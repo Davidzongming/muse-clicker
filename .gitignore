@@ -1,0 +1,11 @@
+.build/
+dist/
+.DS_Store
+*.log
+*.p12
+*.key
+*.pem
+.env
+.env.*
+/REQUIREMENT-*.md
+/RESUME-SUMMARY.md
