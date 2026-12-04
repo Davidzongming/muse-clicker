@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Carbon
+import ServiceManagement
 import UniformTypeIdentifiers
 
 @MainActor
@@ -20,6 +21,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private let statusBadge = StatusBadge(mode: .paused)
     private let accessibilityStatus = PermissionIndicator("辅助功能")
     private let recordingStatus = PermissionIndicator("屏幕录制", optionalNote: "仅辅助功能模式无需授予")
+    private let loginToggle = NSButton(checkboxWithTitle: "登录时自动启动", target: nil, action: nil)
+    private let loginStatus = NSTextField(labelWithString: "")
+    private var loginEnabled = true
+    private var loginError: String?
     private let stateLabel = NSTextField(wrappingLabelWithString: "已暂停")
     private let startButton = NSButton(title: "开始识别", target: nil, action: nil)
     private let stopButton = NSButton(title: "暂停", target: nil, action: nil)
@@ -30,6 +35,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private let detector = Detector()
     private var timer: Timer?
     private var running = false
+    private var lifecycle = RunLifecycle()
+    private let stateStore = ClickerStateStore()
     private var busy = false
     private var permit: RunPermit?
     private var gate = DetectionGate()
@@ -38,37 +45,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private var clickCount = 0
     private var hotKey: EventHotKeyRef?
     private var eventHandler: EventHandlerRef?
-    private var sleepObserver: NSObjectProtocol?
-    private var sessionObserver: NSObjectProtocol?
+    private var workspaceObservers: [NSObjectProtocol] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildWindow()
         buildMenu()
-        loadPreferences()
+        loadState()
         refreshApps()
         updatePermissions()
         registerPauseHotKey()
         let center = NSWorkspace.shared.notificationCenter
-        sleepObserver = center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.stop(reason: "电脑即将休眠，已暂停") }
-        }
-        sessionObserver = center.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.stop(reason: "会话离开前台，已暂停") }
-        }
+        workspaceObservers = [
+            center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.suspend(.sleep, reason: "电脑即将休眠，暂时停止扫描") }
+            },
+            center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.resume(.sleep, event: "唤醒后已恢复") }
+            },
+            center.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.suspend(.sessionInactive, reason: "会话离开前台，暂时停止扫描") }
+            },
+            center.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.resume(.sessionInactive, event: "会话恢复后已恢复") }
+            },
+        ]
         let timer = Timer(timeInterval: 0.85, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
-        appendLog("准备就绪。请选择 Muse，先用“仅识别”检查，再取消勾选启用点击。")
+        applyLoginPreference()
+        if let mode = lifecycle.activeMode {
+            restoreRun(mode, event: "已恢复上次状态")
+        } else {
+            appendLog("准备就绪，当前暂停。")
+        }
         showWindow()
     }
 
     private func buildWindow() {
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 790),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 820),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = "Muse Clicker · 授权点击助手"
-        window.contentMinSize = NSSize(width: 720, height: 740)
+        window.contentMinSize = NSSize(width: 720, height: 770)
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
@@ -80,7 +99,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             makeRulesSection(),
             makePermissionsSection(),
             makeActivitySection(),
-            label("本地处理，不上传或保存截图。关闭窗口后仍在菜单栏；退出程序会停止。每次启动默认暂停。", size: 11)
+            label("本地处理，不上传或保存截图。关闭窗口后仍在菜单栏。再次启动时恢复上次的布防模式。", size: 11)
         ])
         pin(stack, to: content, horizontal: 24, vertical: 16)
     }
@@ -145,7 +164,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let screen = button("授权屏幕录制", #selector(requestScreenCapture))
         let refresh = button("刷新权限", #selector(updatePermissions))
         let options = row([ax, screen, refresh, NSView(), accessibilityStatus, recordingStatus])
-        return section("权限状态", [options])
+        loginToggle.target = self
+        loginToggle.action = #selector(loginPreferenceChanged)
+        loginStatus.font = .systemFont(ofSize: 11)
+        loginStatus.textColor = .secondaryLabelColor
+        loginStatus.lineBreakMode = .byTruncatingTail
+        loginStatus.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return section("权限状态", [options, row([loginToggle, loginStatus])])
     }
 
     private func makeActivitySection() -> NSView {
@@ -315,13 +340,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
     }
 
-    private func selectTarget(_ url: URL) {
+    @discardableResult
+    private func selectTarget(_ url: URL, expectedBundleID: String? = nil) -> Bool {
         let resolvedURL = url.standardizedFileURL.resolvingSymlinksInPath()
-        guard let bundle = Bundle(url: resolvedURL), let id = bundle.bundleIdentifier, id != Bundle.main.bundleIdentifier else {
+        guard let bundle = Bundle(url: resolvedURL), let id = bundle.bundleIdentifier, id != Bundle.main.bundleIdentifier,
+              expectedBundleID == nil || (expectedBundleID == id && resolvedURL.path == url.path) else {
             setState("无法选择此应用：需要有效的 .app 和 Bundle Identifier")
-            return
+            return false
         }
-        guard resolvedURL != targetURL || id != targetBundleID else { return }
+        guard resolvedURL != targetURL || id != targetBundleID else { return true }
         targetURL = resolvedURL
         targetBundleID = id
         targetName = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
@@ -329,6 +356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             ?? url.deletingPathExtension().lastPathComponent
         targetLabel.stringValue = "\(targetName) · \(id) · \(resolvedURL.path)"
         settingsChanged()
+        return true
     }
 
     private var rules: ApprovalRules {
@@ -336,47 +364,107 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                       contextPhrases: ApprovalRules.split(contextField.stringValue))
     }
 
+    private func armingIssue() -> String? {
+        guard let id = targetBundleID, let url = targetURL else { return "请先选择目标应用" }
+        guard targetStillMatches(id: id, url: url) else { return "目标应用的 bundle ID 或路径已变化" }
+        guard rules.isValid else { return "回退文字与电脑控制说明均不能为空" }
+        guard AXIsProcessTrusted() else { return "请点击“授权辅助功能”，在系统设置中开启权限" }
+        guard methodPopup.indexOfSelectedItem != RecognitionMode.ocrOnly.rawValue || CGPreflightScreenCaptureAccess() else {
+            return "仅文字识别模式需要先开启屏幕录制权限"
+        }
+        return nil
+    }
+
+    private func targetStillMatches(id: String, url: URL) -> Bool {
+        FileManager.default.fileExists(atPath: url.path) && url.resolvingSymlinksInPath() == url &&
+            Bundle(url: url)?.bundleIdentifier == id
+    }
+
     @objc private func start() {
         updatePermissions()
-        guard targetBundleID != nil else { setState("请先选择 Muse 应用"); return }
-        guard rules.isValid else { setState("回退文字与电脑控制说明不能为空；始终允许无需填入回退文字"); return }
-        guard AXIsProcessTrusted() else { setState("请点击“授权辅助功能”，在系统设置中开启权限"); return }
-        guard methodPopup.indexOfSelectedItem != RecognitionMode.ocrOnly.rawValue || CGPreflightScreenCaptureAccess() else {
-            setState("仅文字识别模式需要先开启屏幕录制权限"); return
+        guard !lifecycle.suspended else { return }
+        if let issue = armingIssue() { setState(issue); return }
+        let mode: ArmingMode = dryRun.state == .on ? .dryRun : .automatic
+        lifecycle.requestedMode = mode
+        guard persistState() else { return }
+        startScanning(mode, event: "开始")
+    }
+
+    private func restoreRun(_ mode: ArmingMode, event: String) {
+        if let issue = armingIssue() {
+            let message = "未自动恢复：\(issue)"
+            stop(reason: message, logWhenPaused: true)
+            return
         }
+        startScanning(mode, event: "\(event)：")
+    }
+
+    private func startScanning(_ mode: ArmingMode, event: String) {
         permit?.cancel()
         permit = RunPermit()
-        gate = DetectionGate()
+        // Sleep suspends an existing run; its click locks remain while observations start afresh.
+        gate.interrupted()
         observedKey = nil
         running = true
         startButton.isEnabled = false
         stopButton.isEnabled = true
-        savePreferences()
-        let mode = dryRun.state == .on ? "仅识别" : "自动点击"
-        setState("\(mode)已开启，等待 \(targetName) 的授权提示")
-        appendLog("开始\(mode)。按 ⌃⌥⌘P 可随时暂停。")
+        setState("\(mode.label)已开启，等待 \(targetName) 的授权提示")
+        appendLog("\(event)\(mode.label)。按 ⌃⌥⌘P 可随时暂停。")
         statusItem.button?.image = NSImage(systemSymbolName: "hand.tap.fill", accessibilityDescription: "正在检测")
-        statusItem.button?.toolTip = "Muse Clicker · \(mode)中"
+        statusItem.button?.toolTip = "Muse Clicker · \(mode.label)中"
     }
 
     @objc private func pause() { stop(reason: "已暂停") }
 
-    private func stop(reason: String) {
+    private func stop(reason: String, logWhenPaused: Bool = false) {
+        let wasArmed = lifecycle.requestedMode != .paused
+        lifecycle.requestedMode = .paused
+        endScanning(reason: reason)
+        gate = DetectionGate()
+        if persistState(), wasArmed || logWhenPaused { appendLog(reason) }
+    }
+
+    private func endScanning(reason: String) {
         permit?.cancel()
         permit = nil
-        if running { appendLog(reason) }
         running = false
-        gate = DetectionGate()
+        gate.interrupted()
         observedKey = nil
-        startButton.isEnabled = true
-        stopButton.isEnabled = false
+        startButton.isEnabled = !lifecycle.suspended
+        stopButton.isEnabled = lifecycle.requestedMode != .paused
         statusItem?.button?.image = NSImage(systemSymbolName: "hand.tap", accessibilityDescription: "已暂停")
         statusItem?.button?.toolTip = "Muse Clicker · 已暂停"
         setState(reason)
     }
 
+    private func suspend(_ cause: RunLifecycle.Suspension, reason: String) {
+        let wasRunning = running
+        lifecycle.suspend(cause)
+        endScanning(reason: wasRunning ? reason : stateLabel.stringValue)
+        gate.suspend()
+        if wasRunning { appendLog(reason) }
+    }
+
+    private func resume(_ cause: RunLifecycle.Suspension, event: String) {
+        if let mode = lifecycle.resume(cause) {
+            restoreRun(mode, event: event)
+        } else if !lifecycle.suspended, lifecycle.requestedMode == .paused {
+            startButton.isEnabled = true
+        }
+    }
+
     private func tick() {
         guard running, !busy, let permit, permit.isActive(), let targetBundleID, let targetURL else { return }
+        guard targetStillMatches(id: targetBundleID, url: targetURL) else {
+            stop(reason: "已暂停：目标应用的 bundle ID 或路径已变化")
+            return
+        }
+        guard AXIsProcessTrusted() else { stop(reason: "已暂停：辅助功能权限已失效"); return }
+        let mode = RecognitionMode(rawValue: methodPopup.indexOfSelectedItem) ?? .automatic
+        if mode == .ocrOnly, !CGPreflightScreenCaptureAccess() {
+            stop(reason: "已暂停：屏幕录制权限已失效")
+            return
+        }
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: targetBundleID).first(where: {
             $0.bundleURL?.standardizedFileURL.resolvingSymlinksInPath() == targetURL && !$0.isTerminated
         }) else {
@@ -386,14 +474,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
         busy = true
         let currentRules = rules
-        let mode = RecognitionMode(rawValue: methodPopup.indexOfSelectedItem) ?? .automatic
         let detectOnly = dryRun.state == .on
         Task { @MainActor in
             defer { busy = false }
             let target = TargetIdentity(bundleID: targetBundleID, url: targetURL)
             let result = await detector.inspect(pid: app.processIdentifier, target: target, rules: currentRules, mode: mode, permit: permit)
             guard running, permit.isActive() else { return }
-            switch result {
+            gate.observeEmptyWindows(result.emptyWindows)
+            switch result.outcome {
+            case .pauseRun(let reason):
+                stop(reason: "已暂停：\(reason)")
             case .blocked(let message):
                 gate.interrupted()
                 if observedKey != "blocked:\(message)" {
@@ -405,8 +495,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 gate.absent(axConfirmed: axConfirmed)
                 observedKey = nil
                 setState(message)
-            case .found(let candidate, let skipped):
-                let ready = gate.observe(candidate.key, promptID: candidate.promptID)
+            case .found(let candidates):
+                guard let candidate = gate.nextCandidate(candidates, window: { $0.promptID }) else {
+                    gate.interrupted()
+                    setState("继续扫描，等待已跳过的授权提示消失")
+                    return
+                }
+                let skipped = candidates.count - 1
+                let ready = gate.observe(candidate.key, promptID: candidate.promptID) {
+                    appendLog("门闩超时释放：当前完整合规提示已重新验证；已重置稳定观测计数，仍须两次稳定观测及原有点前复核")
+                }
                 let location = candidate.desktopState.description
                 let logKey = "\(candidate.key):\(location):\(skipped)"
                 if observedKey != logKey {
@@ -422,15 +520,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                     let report = await detector.perform(candidate, rules: currentRules, permit: permit)
                     guard running, permit.isActive() else { return }
                     if let skipped = report.skippedFrame {
-                        gate.skipFrame(candidate.promptID, primaryWasSent: skipped.primaryWasSent)
-                        appendLog(skipped.message)
+                        if skipped.primaryWasSent {
+                            gate.skipCard(candidate.promptID, method: candidate.method)
+                            appendLog("已跳过当前授权提示，继续扫描：\(skipped.message)")
+                        } else {
+                            gate.skipFrame(candidate.promptID, primaryWasSent: false)
+                            appendLog(skipped.message)
+                        }
                         setState(skipped.message)
                         return
                     }
                     for line in report.logs { appendLog(line) }
-                    if let error = report.error {
-                        stop(reason: "已暂停：\(error)")
+                    if case .pauseRun(let reason) = report.abort {
+                        stop(reason: "已暂停：\(reason)")
+                    } else if case .skipCard(let reason) = report.abort {
+                        gate.skipCard(candidate.promptID, method: candidate.method)
+                        appendLog("已跳过当前授权提示，继续扫描：\(reason)")
+                        setState("已跳过当前授权提示，继续扫描")
                     } else if let choice = report.choice {
+                        gate.clicked(candidate.promptID, method: candidate.method)
                         clickCount += 1
                         appendLog("已发送点击：\(choice.rawValue) · \(candidate.method.rawValue) · 本次启动累计 \(clickCount) 次")
                         setState("已发送点击，等待提示消失；累计 \(clickCount) 次")
@@ -448,10 +556,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             guard index >= 0, index < methodPopup.numberOfItems else { return "未选择" }
             return methodPopup.item(at: index)?.title ?? "未选择"
         }) else { return }
-        if !running { appendLog(message) }
-        stop(reason: message)
         startButton.title = current.detectOnly ? "开始识别" : "开始自动点击"
-        savePreferences(current)
+        stop(reason: message, logWhenPaused: true)
     }
 
     func controlTextDidChange(_ obj: Notification) { settingsChanged() }
@@ -528,26 +634,108 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                                 contextText: contextField.currentEditor()?.string ?? contextField.stringValue)
     }
 
-    private func savePreferences(_ snapshot: SettingsSnapshot? = nil) {
-        let current = snapshot ?? settingsSnapshot
-        let defaults = UserDefaults.standard
-        defaults.set(current.target?.path, forKey: "targetPath")
-        defaults.set(current.buttonText, forKey: "buttonLabels")
-        defaults.set(current.contextText, forKey: "contextPhrases")
-        defaults.set(current.recognitionMode, forKey: "recognitionMode")
-        // Running state and automatic-click mode are deliberately not persisted.
+    @discardableResult
+    private func persistState() -> Bool {
+        let state = SavedClickerState(settings: settingsSnapshot, arming: lifecycle.requestedMode, launchAtLogin: loginEnabled)
+        do {
+            try stateStore.save(state)
+            return true
+        } catch {
+            let message = "状态保存失败，已暂停：\(error.localizedDescription)"
+            lifecycle.requestedMode = .paused
+            endScanning(reason: message)
+            gate = DetectionGate()
+            appendLog(message)
+            do { try stateStore.invalidate() }
+            catch { appendLog("无法移除旧状态文件：\(error.localizedDescription)") }
+            return false
+        }
     }
 
-    private func loadPreferences() {
+    private func loadState() {
+        let saved: SavedClickerState?
+        do { saved = try stateStore.load() }
+        catch {
+            saved = nil
+            appendLog("无法读取上次状态，将以暂停模式启动：\(error.localizedDescription)")
+        }
         let defaults = UserDefaults.standard
         let rules = ApprovalRules()
-        buttonField.stringValue = defaults.string(forKey: "buttonLabels") ?? rules.buttonLabels.joined(separator: " | ")
-        contextField.stringValue = defaults.string(forKey: "contextPhrases") ?? rules.contextPhrases.joined(separator: " | ")
-        methodPopup.selectItem(at: min(2, max(0, defaults.integer(forKey: "recognitionMode"))))
-        if let path = defaults.string(forKey: "targetPath"), FileManager.default.fileExists(atPath: path) {
+        let mode = saved?.settings.recognitionMode ?? defaults.integer(forKey: "recognitionMode")
+        buttonField.stringValue = saved?.settings.buttonText ?? defaults.string(forKey: "buttonLabels") ?? rules.buttonLabels.joined(separator: " | ")
+        contextField.stringValue = saved?.settings.contextText ?? defaults.string(forKey: "contextPhrases") ?? rules.contextPhrases.joined(separator: " | ")
+        methodPopup.selectItem(at: min(2, max(0, mode)))
+        dryRun.state = (saved?.settings.detectOnly ?? true) ? .on : .off
+        startButton.title = dryRun.state == .on ? "开始识别" : "开始自动点击"
+        loginEnabled = saved?.launchAtLogin ?? true
+        loginToggle.state = loginEnabled ? .on : .off
+
+        if let saved {
+            lifecycle.requestedMode = saved.restorableMode
+            if let target = saved.settings.target,
+               !selectTarget(URL(fileURLWithPath: target.path), expectedBundleID: target.bundleID) {
+                if saved.arming != .paused { appendLog("未自动恢复：保存的目标应用路径或 bundle ID 已变化") }
+                lifecycle.requestedMode = .paused
+            }
+        } else if let path = defaults.string(forKey: "targetPath"), FileManager.default.fileExists(atPath: path) {
             selectTarget(URL(fileURLWithPath: path))
         }
         settingsChanges = SettingsChangeMonitor(settingsSnapshot)
+        if saved == nil || saved?.arming != lifecycle.requestedMode { _ = persistState() }
+    }
+
+    @objc private func loginPreferenceChanged() {
+        let enabled = loginToggle.state == .on
+        if loginEnabled != enabled {
+            let previous = loginEnabled
+            loginEnabled = enabled
+            guard persistState() else {
+                loginEnabled = previous
+                loginToggle.state = previous ? .on : .off
+                return
+            }
+        }
+        applyLoginPreference()
+    }
+
+    private func applyLoginPreference() {
+        let service = SMAppService.mainApp
+        loginError = nil
+        do {
+            if loginEnabled {
+                // A registered item awaiting approval must be approved by the user in System Settings.
+                if service.status == .notRegistered || service.status == .notFound { try service.register() }
+            } else if service.status == .enabled || service.status == .requiresApproval {
+                try service.unregister()
+            }
+        } catch {
+            loginError = "\(loginEnabled ? "注册" : "取消注册")失败：\(error.localizedDescription)"
+        }
+        refreshLoginStatus()
+    }
+
+    private func refreshLoginStatus() {
+        let status = SMAppService.mainApp.status
+        let actual: String
+        switch status {
+        case .enabled: actual = "已注册"
+        case .requiresApproval: actual = "请在系统设置 → 通用 → 登录项中允许"
+        case .notRegistered: actual = "未注册"
+        case .notFound: actual = "系统未找到此应用的登录项"
+        @unknown default: actual = "系统状态未知"
+        }
+        let matched = (loginEnabled && status == .enabled) || (!loginEnabled && status == .notRegistered)
+        if matched { loginError = nil }
+        let message = ([actual] + (loginError.map { [$0] } ?? [])).joined(separator: " · ")
+        if loginStatus.stringValue != message {
+            loginStatus.stringValue = message
+            loginStatus.toolTip = message
+            appendLog("登录时自动启动（\(loginEnabled ? "开" : "关")）：\(message)")
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if window != nil { refreshLoginStatus() }
     }
 
     private func registerPauseHotKey() {
@@ -574,8 +762,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         timer?.invalidate()
         if let hotKey { UnregisterEventHotKey(hotKey) }
         if let eventHandler { RemoveEventHandler(eventHandler) }
-        if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
-        if let sessionObserver { NSWorkspace.shared.notificationCenter.removeObserver(sessionObserver) }
+        for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
     }
 }
 

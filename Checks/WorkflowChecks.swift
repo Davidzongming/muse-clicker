@@ -74,7 +74,7 @@ struct WorkflowChecks {
                 if let plan = select(controls).plan { backgroundCandidates.consider(plan) }
             }
         }
-        check(backgroundCandidates.first?.choice == .dropdown && backgroundCandidates.skipped == 1,
+        check(backgroundCandidates.values.first?.choice == .dropdown && backgroundCandidates.values.count == 2,
               "Covered AX scan selects the first valid window and counts later matches")
         check(taskPlan.choice == .task, "Task fallback when no Always or dropdown")
         check(dropPlan.choice == .dropdown, "Dropdown before task")
@@ -125,49 +125,84 @@ struct WorkflowChecks {
         let taskReport = await ApprovalWorkflow.run(plan: taskPlan, rules: rules, dryRun: false, operations: taskFake.operations)
         check(taskFake.events == ["primary"] && taskReport.choice == .task, "Task only path")
 
+        // Expiry only rearms the gate; the original workflow must still validate before input.
+        let timeoutWindow = PromptWindowIdentity(pid: 30, accessibilityID: 80)
+        var timeoutGate = DetectionGate()
+        timeoutGate.clicked(timeoutWindow, method: .accessibility, now: 100)
+        check(!timeoutGate.observe(taskPlan.stableKey, promptID: timeoutWindow, now: 126), "Expired hold starts a new stable pair")
+        check(timeoutGate.observe(taskPlan.stableKey, promptID: timeoutWindow, now: 127), "Expired hold requires second stable observation")
+        timeoutGate.clicked(timeoutWindow, method: .accessibility, now: 127)
+        let timeoutFailure = FakeOperations(); timeoutFailure.failValidation = 1
+        let timeoutReport = await ApprovalWorkflow.run(plan: taskPlan, rules: rules, dryRun: false, operations: timeoutFailure.operations)
+        check(timeoutReport.abort != nil && timeoutFailure.validations == 1 && timeoutFailure.events.isEmpty,
+              "Failed original pre-click validation after timeout sends no input")
+        timeoutGate.skipCard(timeoutWindow, method: .accessibility)
+        check(!timeoutGate.observe(taskPlan.stableKey, promptID: timeoutWindow, now: 1_000_000_000) &&
+              !timeoutGate.observe(taskPlan.stableKey, promptID: timeoutWindow, now: 1_000_000_001),
+              "Failed revalidation remains skipped even long after timeout")
+
+        var successfulTimeoutGate = DetectionGate()
+        successfulTimeoutGate.clicked(timeoutWindow, method: .accessibility, now: 200)
+        check(!successfulTimeoutGate.observe(taskPlan.stableKey, promptID: timeoutWindow, now: 226) &&
+              successfulTimeoutGate.observe(taskPlan.stableKey, promptID: timeoutWindow, now: 227),
+              "Successful retry also requires two stable observations after expiry")
+        successfulTimeoutGate.clicked(timeoutWindow, method: .accessibility, now: 227)
+        let timeoutSuccess = FakeOperations()
+        let timeoutSuccessReport = await ApprovalWorkflow.run(plan: taskPlan, rules: rules, dryRun: false, operations: timeoutSuccess.operations)
+        check(timeoutSuccessReport.choice == .task && timeoutSuccess.validations == 1 && timeoutSuccess.events == ["primary"],
+              "Successful timeout retry passes original validation and sends exactly one action")
+        successfulTimeoutGate.clicked(timeoutWindow, method: .accessibility, now: 230)
+        check(!successfulTimeoutGate.observe(taskPlan.stableKey, promptID: timeoutWindow, now: 253),
+              "Successful completion refreshes the pre-action timestamp after workflow delay")
+        check(!successfulTimeoutGate.observe(taskPlan.stableKey, promptID: timeoutWindow, now: 255),
+              "Successful completion preserves the full 25-second hold")
+        check(!successfulTimeoutGate.observe(taskPlan.stableKey, promptID: timeoutWindow, now: 255.001) &&
+              successfulTimeoutGate.observe(taskPlan.stableKey, promptID: timeoutWindow, now: 255.1),
+              "Refreshed completion hold also requires a new stable pair after expiry")
+
         let success = FakeOperations(); success.observations = [.visible(menu), .visible(menu)]
         let successReport = await ApprovalWorkflow.run(plan: dropPlan, rules: rules, dryRun: false, operations: success.operations)
-        check(successReport.error == nil && successReport.choice == .dropdown, "Menu Always selected")
+        check(successReport.abort == nil && successReport.choice == .dropdown, "Menu Always selected")
         check(success.events == ["primary", "read", "read", "choose:始终允许"], "Open then two stable reads then select")
         let noAlways = FakeOperations(); noAlways.observations = [.visible(missing), .visible(missing), .closed, .closed]
         let missingReport = await ApprovalWorkflow.run(plan: dropPlan, rules: rules, dryRun: false, operations: noAlways.operations)
-        check(missingReport.error == nil && missingReport.choice == .task, "Missing Always falls back")
+        check(missingReport.abort == nil && missingReport.choice == .task, "Missing Always falls back")
         check(noAlways.events == ["primary", "read", "read", "dismiss", "read", "read", "fallback"], "Dismiss and confirm closed before fallback")
         let noFallback = FakeOperations(); noFallback.observations = noAlways.observations
         let noFallbackReport = await ApprovalWorkflow.run(plan: genericPlan, rules: rules, dryRun: false, operations: noFallback.operations)
-        check(noFallbackReport.error != nil && !noFallback.events.contains("fallback"), "No task button never guesses generic Allow")
+        check(noFallbackReport.abort != nil && !noFallback.events.contains("fallback"), "No task button never guesses generic Allow")
         let stuck = FakeOperations(); stuck.observations = [.visible(missing)]
         let stuckReport = await ApprovalWorkflow.run(plan: dropPlan, rules: rules, dryRun: false, operations: stuck.operations)
-        check(stuckReport.error != nil && !stuck.events.contains("fallback"), "Menu still open blocks fallback")
+        check(stuckReport.abort != nil && !stuck.events.contains("fallback"), "Menu still open blocks fallback")
         let unknown = FakeOperations()
         let unknownReport = await ApprovalWorkflow.run(plan: dropPlan, rules: rules, dryRun: false, operations: unknown.operations)
-        check(unknownReport.error != nil && unknown.events.filter { $0 == "read" }.count == 8, "Bounded wait for unknown menu")
+        check(unknownReport.abort != nil && unknown.events.filter { $0 == "read" }.count == 8, "Bounded wait for unknown menu")
         check(!unknown.events.contains("dismiss") && !unknown.events.contains("fallback"), "Unknown menu never guesses or closes blindly")
 
         for failure in 1...4 {
             let fake = FakeOperations(); fake.observations = [.visible(menu)]; fake.failValidation = failure
             let report = await ApprovalWorkflow.run(plan: dropPlan, rules: rules, dryRun: false, operations: fake.operations)
-            check(report.error != nil && !fake.events.contains(where: { $0.hasPrefix("choose:") }), "Movement/lost prompt/pause blocks menu step \(failure)")
+            check(report.abort != nil && !fake.events.contains(where: { $0.hasPrefix("choose:") }), "Movement/lost prompt/pause blocks menu step \(failure)")
         }
         for failure in 4...7 {
             let fake = FakeOperations(); fake.observations = noAlways.observations; fake.failValidation = failure
             let report = await ApprovalWorkflow.run(plan: dropPlan, rules: rules, dryRun: false, operations: fake.operations)
-            check(report.error != nil && !fake.events.contains("fallback"), "Revalidation blocks fallback step \(failure)")
+            check(report.abort != nil && !fake.events.contains("fallback"), "Revalidation blocks fallback step \(failure)")
         }
         let changed = FakeOperations(); changed.observations = [.visible(menu)]; changed.chooseFails = true
         let changedReport = await ApprovalWorkflow.run(plan: dropPlan, rules: rules, dryRun: false, operations: changed.operations)
-        check(changedReport.error != nil && !changed.events.contains("fallback"), "Changed item does not fall through")
+        check(changedReport.abort != nil && !changed.events.contains("fallback"), "Changed item does not fall through")
         let ambiguousMenu = MenuSnapshot(id: "menu", controls: [menuItem, menuItem], bounds: menu.bounds)
         let ambiguous = FakeOperations(); ambiguous.observations = [.visible(ambiguousMenu)]
         let ambiguousReport = await ApprovalWorkflow.run(plan: dropPlan, rules: rules, dryRun: false, operations: ambiguous.operations)
-        check(ambiguousReport.error != nil && ambiguous.events == ["primary", "read"], "Duplicate menu item stops")
+        check(ambiguousReport.abort != nil && ambiguous.events == ["primary", "read"], "Duplicate menu item stops")
         var unreadable = menu; unreadable.complete = false
         let incomplete = FakeOperations(); incomplete.observations = [.visible(unreadable)]
         let incompleteReport = await ApprovalWorkflow.run(plan: dropPlan, rules: rules, dryRun: false, operations: incomplete.operations)
-        check(incompleteReport.error != nil, "Incomplete menu never fallback")
+        check(incompleteReport.abort != nil, "Incomplete menu never fallback")
         let unstable = FakeOperations(); unstable.observations = [.visible(menu), .visible(missing), .visible(menu), .visible(missing), .visible(menu), .visible(missing), .visible(menu), .visible(missing)]
         let unstableReport = await ApprovalWorkflow.run(plan: dropPlan, rules: rules, dryRun: false, operations: unstable.operations)
-        check(unstableReport.error != nil && !unstable.events.contains("dismiss"), "Unstable menu skipped")
+        check(unstableReport.abort != nil && !unstable.events.contains("dismiss"), "Unstable menu skipped")
 
         let frame = CGRect(x: 0, y: 0, width: 1000, height: 1000)
         func text(_ label: String, _ rect: CGRect, confidence: Float = 0.99) -> TextRegion {

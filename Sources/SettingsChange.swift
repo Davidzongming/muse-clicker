@@ -1,7 +1,7 @@
 import Foundation
 
-struct SettingsSnapshot: Equatable {
-    struct Target: Equatable {
+struct SettingsSnapshot: Codable, Equatable {
+    struct Target: Codable, Equatable {
         let bundleID: String
         let path: String
     }

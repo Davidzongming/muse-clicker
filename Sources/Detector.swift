@@ -61,13 +61,60 @@ struct Candidate {
     }
 }
 
-enum Inspection { case found(Candidate, skipped: Int), absent(String, axConfirmed: Bool), blocked(String) }
+enum Inspection {
+    case found([Candidate]), absent(String, axConfirmed: Bool), blocked(String), pauseRun(String)
+}
+
+struct InspectionResult {
+    let outcome: Inspection
+    let emptyWindows: [PromptWindowIdentity]
+}
+
+struct AXSnapshotBudget: Equatable {
+    let seconds: TimeInterval
+    let elementLimit: Int
+
+    static let firstPass = AXSnapshotBudget(seconds: 0.8, elementLimit: 900)
+    static let retry = AXSnapshotBudget(seconds: 3, elementLimit: 2_700)
+
+    static func inspect<Result>(mayRetry: () -> Bool, isComplete: (Result) -> Bool,
+                                read: (AXSnapshotBudget) -> Result) -> Result {
+        let initial = read(.firstPass)
+        guard !isComplete(initial), mayRetry() else { return initial }
+        return read(.retry)
+    }
+}
+
+enum AXDiscoveryRetry {
+    static let appTimeout: Float = 0.12
+    static let retryTimeout: Float = 2.5
+
+    static func windows<Window>(mayRetry: () -> Bool, read: () -> (AXError, [Window]?),
+                                retry: () -> (AXError, [Window]?)?) -> [Window] {
+        let (error, windows) = read()
+        if error == .success, let windows, !windows.isEmpty { return windows }
+        // AX explicitly reported no value. An empty array can instead be retried once.
+        guard error != .noValue, mayRetry(),
+              let (retryError, retryWindows) = retry(), retryError == .success else { return [] }
+        return retryWindows ?? []
+    }
+
+    static func frame(mayRetry: () -> Bool, read: () -> CGRect?, retry: () -> CGRect?) -> CGRect? {
+        if let frame = read(), frame.hasUsableBounds { return frame }
+        guard mayRetry(), let frame = retry(), frame.hasUsableBounds else { return nil }
+        return frame
+    }
+}
 
 enum AXReader {
-    static func value(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+    private static func attribute(_ element: AXUIElement, _ name: String) -> (AXError, CFTypeRef?) {
         var result: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, name as CFString, &result) == .success else { return nil }
-        return result
+        let error = AXUIElementCopyAttributeValue(element, name as CFString, &result)
+        return (error, result)
+    }
+    static func value(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+        let (error, result) = attribute(element, name)
+        return error == .success ? result : nil
     }
     static func string(_ element: AXUIElement, _ name: String) -> String? { value(element, name) as? String }
     static func elements(_ element: AXUIElement, _ name: String) -> [AXUIElement] { value(element, name) as? [AXUIElement] ?? [] }
@@ -75,9 +122,9 @@ enum AXReader {
         guard let result = value(element, name), CFGetTypeID(result) == AXUIElementGetTypeID() else { return nil }
         return unsafeBitCast(result, to: AXUIElement.self)
     }
-    static func frame(_ element: AXUIElement) -> CGRect? {
-        guard let position = value(element, kAXPositionAttribute), CFGetTypeID(position) == AXValueGetTypeID(),
-              let size = value(element, kAXSizeAttribute), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+    static func frame(_ element: AXUIElement, read: (AXUIElement, String) -> CFTypeRef? = value) -> CGRect? {
+        guard let position = read(element, kAXPositionAttribute), CFGetTypeID(position) == AXValueGetTypeID(),
+              let size = read(element, kAXSizeAttribute), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
         var point = CGPoint.zero
         var dimensions = CGSize.zero
         guard AXValueGetValue(unsafeBitCast(position, to: AXValue.self), .cgPoint, &point),
@@ -85,9 +132,40 @@ enum AXReader {
               dimensions.width > 0, dimensions.height > 0 else { return nil }
         return CGRect(origin: point, size: dimensions)
     }
+
+    static func inspectWindows(_ app: AXUIElement, mayRetry: () -> Bool) -> [AXUIElement] {
+        AXUIElementSetMessagingTimeout(app, AXDiscoveryRetry.appTimeout)
+        func readWindows() -> (AXError, [AXUIElement]?) {
+            let (error, result) = attribute(app, kAXWindowsAttribute)
+            return (error, result as? [AXUIElement])
+        }
+        return AXDiscoveryRetry.windows(mayRetry: mayRetry, read: readWindows) {
+            withDiscoveryTimeout(app, restoreTo: AXDiscoveryRetry.appTimeout) { readWindows() }
+        }
+    }
+
+    static func inspectFrame(_ window: AXUIElement, mayRetry: () -> Bool) -> CGRect? {
+        AXDiscoveryRetry.frame(mayRetry: mayRetry, read: { frame(window) }) {
+            // AXWindows returns elements with the default messaging timeout.
+            withDiscoveryTimeout(window, restoreTo: 0) { frame(window) }
+        }
+    }
+
+    private static func withDiscoveryTimeout<Value>(_ element: AXUIElement, restoreTo timeout: Float,
+                                                    read: () -> Value?) -> Value? {
+        guard AXUIElementSetMessagingTimeout(element, AXDiscoveryRetry.retryTimeout) == .success else { return nil }
+        defer { AXUIElementSetMessagingTimeout(element, timeout) }
+        return read()
+    }
+
     static func supports(_ element: AXUIElement, action: String = kAXPressAction) -> Bool {
+        let (error, result) = actionNames(element)
+        return error == .success && (result as? [String] ?? []).contains(action)
+    }
+    private static func actionNames(_ element: AXUIElement) -> (AXError, CFArray?) {
         var actions: CFArray?
-        return AXUIElementCopyActionNames(element, &actions) == .success && (actions as? [String] ?? []).contains(action)
+        let error = AXUIElementCopyActionNames(element, &actions)
+        return (error, actions)
     }
     struct Snapshot {
         var texts: [String] = []
@@ -96,40 +174,90 @@ enum AXReader {
         var menus: [AXUIElement] = []
         var complete = true
     }
-    static func snapshot(_ root: AXUIElement, rules: ApprovalRules, permit: RunPermit) -> Snapshot {
+    // Used only by inspection. A synchronous AX request must use the time remaining in
+    // its attempt, or several slow attributes on one node could overrun the deadline.
+    private final class InspectionAccess {
+        private let end: TimeInterval
+        private let permit: RunPermit
+        private var failed = false
+
+        init(budget: AXSnapshotBudget, permit: RunPermit) {
+            self.end = ProcessInfo.processInfo.systemUptime + budget.seconds
+            self.permit = permit
+        }
+
+        var active: Bool { !failed && permit.isActive() && ProcessInfo.processInfo.systemUptime < end }
+
+        func request<Value>(_ element: AXUIElement, _ operation: () -> (AXError, Value)) -> Value? {
+            let remaining = end - ProcessInfo.processInfo.systemUptime
+            guard !failed, permit.isActive(), remaining > 0,
+                  AXUIElementSetMessagingTimeout(element, Float(remaining)) == .success else {
+                failed = true
+                return nil
+            }
+            // Inspection windows and their returned children use the default before and after a request.
+            defer { AXUIElementSetMessagingTimeout(element, 0) }
+            let (error, result) = operation()
+            if error == .cannotComplete || !active { failed = true; return nil }
+            return error == .success ? result : nil
+        }
+    }
+
+    static func snapshot(_ root: AXUIElement, rules: ApprovalRules, permit: RunPermit,
+                         inspectionBudget: AXSnapshotBudget? = nil) -> Snapshot {
         var result = Snapshot()
         var stack = [root]
         var visited = Set<CFHashCode>()
-        let deadline = Date().addingTimeInterval(0.8)
+        let deadline = Date().addingTimeInterval(AXSnapshotBudget.firstPass.seconds)
+        let access = inspectionBudget.map { InspectionAccess(budget: $0, permit: permit) }
+        let elementLimit = (inspectionBudget ?? .firstPass).elementLimit
+        func read(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+            guard let access else { return value(element, name) }
+            return access.request(element) { attribute(element, name) } ?? nil
+        }
         while let element = stack.popLast() {
-            guard permit.isActive(), Date() < deadline, visited.count < 900 else { result.complete = false; break }
+            guard permit.isActive(), (access?.active ?? (Date() < deadline)), visited.count < elementLimit else {
+                result.complete = false
+                break
+            }
             guard visited.insert(CFHash(element)).inserted else { continue }
-            if (value(element, "AXHidden") as? Bool) == true { continue }
-            let role = string(element, kAXRoleAttribute) ?? ""
+            if (read(element, "AXHidden") as? Bool) == true { continue }
+            let role = read(element, kAXRoleAttribute) as? String ?? ""
             if role == kAXMenuRole { result.menus.append(element) }
             let texts = [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, kAXHelpAttribute, kAXIdentifierAttribute]
-                .compactMap { string(element, $0) }.filter { !$0.isEmpty }
+                .compactMap { read(element, $0) as? String }.filter { !$0.isEmpty }
             result.texts.append(contentsOf: texts)
             let menuButton = role == kAXMenuButtonRole || role == kAXPopUpButtonRole
             let interactive = menuButton || [kAXButtonRole, kAXRadioButtonRole, kAXCheckBoxRole, kAXMenuItemRole].contains(role)
             let allow = texts.first { rules.isAllowFamily($0) }
             let deny = texts.first { rules.hasDeny([$0]) }
             let arrow = texts.first { ApprovalRules.equals($0, ApprovalRules.axArrowLabels) }
-            if let rect = frame(element), interactive || deny != nil {
+            if let rect = frame(element, read: read), interactive || deny != nil {
                 let relevantLabel = allow ?? deny ?? arrow
                 if relevantLabel != nil || menuButton || role == kAXMenuItemRole {
                     let label = relevantLabel ?? texts.first ?? ""
                     let kind: ControlKind = role == kAXMenuItemRole ? .menuItem :
                         ((arrow != nil && allow == nil) || (menuButton && allow == nil) ? .arrow : (menuButton ? .menuButton : (interactive ? .button : .other)))
                     let id = "ax-\(CFHash(element))"
-                    let actionable = (value(element, kAXEnabledAttribute) as? Bool) != false && supports(element)
+                    let enabled = (read(element, kAXEnabledAttribute) as? Bool) != false
+                    let canPress: Bool
+                    if !enabled {
+                        canPress = false
+                    } else if let access {
+                        let actions = access.request(element) { actionNames(element) } ?? nil
+                        canPress = (actions as? [String] ?? []).contains(kAXPressAction)
+                    } else {
+                        canPress = supports(element)
+                    }
+                    let actionable = enabled && canPress
                     result.controls.append(ApprovalControl(id: id, label: label, rect: rect, kind: kind, actionable: actionable))
                     result.references[id] = element
                 }
             }
-            stack.append(contentsOf: elements(element, kAXChildrenAttribute))
-            stack.append(contentsOf: elements(element, "AXContents"))
+            stack.append(contentsOf: read(element, kAXChildrenAttribute) as? [AXUIElement] ?? [])
+            stack.append(contentsOf: read(element, "AXContents") as? [AXUIElement] ?? [])
         }
+        if access?.active == false { result.complete = false }
         return result
     }
 }
@@ -138,7 +266,7 @@ enum ScreenshotCapture {
     typealias Completion = @Sendable (CGImage?, Error?) -> Void
 
     static func image(in rect: CGRect) async throws -> CGImage {
-        guard rect.hasUsableBounds else { throw OCRFrameFailure("截图范围无效，已跳过本轮") }
+        guard rect.hasUsableBounds else { throw ScanFrameFailure("截图范围无效，已跳过本轮") }
         return try await awaitImage { completion in
             SCScreenshotManager.captureImage(in: rect, completionHandler: completion)
         }
@@ -156,11 +284,11 @@ enum ScreenshotCapture {
                 }
                 guard let callback else { return }
                 if let error {
-                    callback.resume(throwing: OCRFrameFailure("截图捕获失败，已跳过本轮：\(error.localizedDescription)"))
+                    callback.resume(throwing: ScanFrameFailure("截图捕获失败，已跳过本轮：\(error.localizedDescription)"))
                 } else if let image {
                     callback.resume(returning: image)
                 } else {
-                    callback.resume(throwing: OCRFrameFailure("截图回调未返回图像，已跳过本轮"))
+                    callback.resume(throwing: ScanFrameFailure("截图回调未返回图像，已跳过本轮"))
                 }
             }
         }
@@ -176,7 +304,7 @@ actor Detector {
         do {
             try VNImageRequestHandler(cgImage: image).perform([request])
         } catch {
-            throw OCRFrameFailure("文字识别失败，已跳过本轮：\(error.localizedDescription)")
+            throw ScanFrameFailure("文字识别失败，已跳过本轮：\(error.localizedDescription)")
         }
         let regions = (request.results ?? []).flatMap { observation -> [TextRegion] in
             guard let text = observation.topCandidates(1).first else { return [] }
@@ -193,7 +321,7 @@ actor Detector {
             return [TextRegion(text: text.string, rect: observation.boundingBox, confidence: text.confidence)]
         }
         guard regions.allSatisfy({ $0.rect.hasUsableBounds && $0.confidence.isFinite }) else {
-            throw OCRFrameFailure("文字识别返回无效的文字范围，已跳过本轮")
+            throw ScanFrameFailure("文字识别返回无效的文字范围，已跳过本轮")
         }
         return regions
     }
@@ -201,7 +329,7 @@ actor Detector {
     private func check(_ candidate: Candidate, permit: RunPermit, allowMenuOverlay: Bool = false) throws {
         guard permit.isActive() else { throw ApprovalFailure("已暂停，不再发送操作") }
         guard candidate.target.matches(candidate.pid), AXIsProcessTrusted() else {
-            throw ApprovalFailure("目标应用身份或权限改变，已跳过")
+            throw ApprovalFailure("目标应用身份或辅助功能权限改变", global: true)
         }
         if candidate.method == .accessibility {
             let app = AXUIElementCreateApplication(candidate.pid)
@@ -211,23 +339,23 @@ actor Detector {
                   AXReader.elements(app, kAXWindowsAttribute).contains(where: { CFEqual($0, window) }),
                   (AXReader.value(window, kAXMinimizedAttribute) as? Bool) != true,
                   let frame = AXReader.frame(window), Self.sameFrame(frame, candidate.frame) else {
-                throw ApprovalFailure("AX 目标窗口已移动、关闭或最小化，已跳过")
+                throw ScanFrameFailure("AX 目标窗口暂时无法确认或位置已改变，本轮停止操作")
             }
         } else {
             let windows = WindowRecord.visible()
             guard let record = currentCGWindow(for: candidate, in: windows) else {
-                throw ApprovalFailure("目标窗口移动、消失或不在当前桌面，已跳过 OCR")
+                throw ScanFrameFailure("目标窗口移动、消失或不在当前桌面，本轮停止 OCR 操作")
             }
             let overlays = allowMenuOverlay ? menuOverlays(candidate, in: windows) : []
             let state = record.desktopState(in: windows, frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
                                             ignoring: Set(overlays.map(\.id)))
             guard overlays.count <= 1, state.allows(.ocr),
                   overlays.allSatisfy({ !$0.desktopState(in: windows, frontmostPID: candidate.pid).isCovered }) else {
-                throw ApprovalFailure(ocrUnavailable)
+                throw ScanFrameFailure(ocrUnavailable)
             }
         }
         guard !CGEventSource.buttonState(.combinedSessionState, button: .left),
-              !CGEventSource.buttonState(.combinedSessionState, button: .right) else { throw ApprovalFailure("鼠标正在使用，已跳过") }
+              !CGEventSource.buttonState(.combinedSessionState, button: .right) else { throw ScanFrameFailure("鼠标正在使用，本轮停止操作") }
     }
     private static func sameFrame(_ a: CGRect, _ b: CGRect) -> Bool {
         abs(a.minX - b.minX) < 2 && abs(a.minY - b.minY) < 2 && abs(a.width - b.width) < 2 && abs(a.height - b.height) < 2
@@ -240,13 +368,15 @@ actor Detector {
     private func axSnapshot(_ candidate: Candidate, rules: ApprovalRules, permit: RunPermit) throws -> AXReader.Snapshot {
         try check(candidate, permit: permit)
         guard let window = candidate.window else { throw ApprovalFailure("无法重新读取目标窗口") }
-        let snapshot = AXReader.snapshot(window, rules: rules, permit: permit)
-        guard snapshot.complete else { throw ApprovalFailure("界面读取不完整，已跳过") }
+        let snapshot = AXSnapshotBudget.inspect(mayRetry: permit.isActive, isComplete: { $0.complete }) { budget in
+            AXReader.snapshot(window, rules: rules, permit: permit, inspectionBudget: budget)
+        }
+        guard snapshot.complete else { throw ScanFrameFailure("AX 界面读取不完整，本轮停止操作") }
         return snapshot
     }
     private func capture(_ candidate: Candidate, rect: CGRect, permit: RunPermit, allowMenuOverlay: Bool = false) async throws -> [TextRegion] {
         try check(candidate, permit: permit, allowMenuOverlay: allowMenuOverlay)
-        guard CGPreflightScreenCaptureAccess() else { throw ApprovalFailure("缺少屏幕录制权限") }
+        guard CGPreflightScreenCaptureAccess() else { throw ApprovalFailure("屏幕录制权限已失效", global: true) }
         let image = try await ScreenshotCapture.image(in: rect)
         try check(candidate, permit: permit, allowMenuOverlay: allowMenuOverlay)
         let result = try Self.recognize(image)
@@ -275,12 +405,16 @@ actor Detector {
         try check(candidate, permit: permit, allowMenuOverlay: allowMenuOverlay)
     }
 
-    func inspect(pid: pid_t, target: TargetIdentity, rules: ApprovalRules, mode: RecognitionMode, permit: RunPermit) async -> Inspection {
-        guard permit.isActive(), target.matches(pid) else { return .blocked("已暂停或目标应用身份改变") }
-        guard AXIsProcessTrusted() else { return .blocked("请先开启辅助功能权限") }
+    func inspect(pid: pid_t, target: TargetIdentity, rules: ApprovalRules, mode: RecognitionMode, permit: RunPermit) async -> InspectionResult {
+        var emptyWindows: [PromptWindowIdentity] = []
+        func finish(_ outcome: Inspection) -> InspectionResult {
+            InspectionResult(outcome: outcome, emptyWindows: emptyWindows)
+        }
+        guard permit.isActive() else { return finish(.blocked("已暂停")) }
+        guard target.matches(pid) else { return finish(.pauseRun("目标应用身份改变")) }
+        guard AXIsProcessTrusted() else { return finish(.pauseRun("辅助功能已失效")) }
         let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.12)
-        let windows = AXReader.elements(app, kAXWindowsAttribute)
+        let windows = AXReader.inspectWindows(app) { permit.isActive() && target.matches(pid) }
         // CG records identify windows on the current desktop even when another window covers them.
         // AXWindows supplies the scan order and the elements used for all AX actions.
         let onDesktop = WindowRecord.visible()
@@ -290,6 +424,7 @@ actor Detector {
         let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         var candidates = WindowCandidates<Candidate>()
         var incomplete = windows.isEmpty
+        var uncertainAbsence = false
         var unsafe: String?
         func candidate(_ plan: ApprovalPlan, frame: CGRect, method: DetectionMethod, identity: PromptWindowIdentity,
                        window: AXUIElement?, controls: [ApprovalControl], desktopState: DesktopWindowState) -> Candidate {
@@ -298,11 +433,15 @@ actor Detector {
                       baselineControls: controls, desktopState: desktopState)
         }
         if mode != .ocrOnly {
+            var inspectedWindows = Set<CFHashCode>()
             for window in windows {
-                guard permit.isActive() else { return .blocked("已暂停") }
+                guard permit.isActive() else { return finish(.blocked("已暂停")) }
+                guard inspectedWindows.insert(CFHash(window)).inserted else { continue }
                 guard (AXReader.value(window, kAXMinimizedAttribute) as? Bool) != true else { continue }
-                guard let frame = AXReader.frame(window), frame.hasUsableBounds else { incomplete = true; continue }
-                let snapshot = AXReader.snapshot(window, rules: rules, permit: permit)
+                guard let frame = AXReader.inspectFrame(window, mayRetry: permit.isActive) else { incomplete = true; continue }
+                let snapshot = AXSnapshotBudget.inspect(mayRetry: permit.isActive, isComplete: { $0.complete }) { budget in
+                    AXReader.snapshot(window, rules: rules, permit: permit, inspectionBudget: budget)
+                }
                 guard snapshot.complete else { incomplete = true; continue }
                 switch PromptPlanner.selectAX(controls: snapshot.controls, texts: snapshot.texts, frame: frame, rules: rules) {
                 case .found(let plan):
@@ -315,22 +454,28 @@ actor Detector {
                     candidates.consider(candidate(plan, frame: frame, method: .accessibility, identity: identity,
                                                   window: window, controls: [], desktopState: state))
                 case .unsafe(let message): unsafe = unsafe ?? message
-                case .absent: break
+                case .absent:
+                    if !snapshot.texts.isEmpty, !rules.hasContext(snapshot.texts), !rules.hasDeny(snapshot.texts) {
+                        emptyWindows.append(PromptWindowIdentity(pid: pid, accessibilityID: CFHash(window)))
+                    } else { uncertainAbsence = true }
                 }
             }
-            if let first = candidates.first { return .found(first, skipped: candidates.skipped) }
-            if let unsafe { return .blocked(unsafe) }
+            if !candidates.values.isEmpty { return finish(.found(candidates.values)) }
+            if let unsafe { return finish(.blocked(unsafe)) }
         }
         guard mode != .accessibilityOnly else {
-            return incomplete ? .blocked("AX 界面读取不完整，等待可校验的窗口") : .absent("等待授权提示；优先始终允许", axConfirmed: true)
+            if uncertainAbsence { return finish(.blocked("授权提示信息不完整，等待重新校验")) }
+            return finish(incomplete ? .blocked("AX 界面读取不完整，等待可校验的窗口") : .absent("等待授权提示；优先始终允许", axConfirmed: true))
         }
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return .blocked(ocrUnavailable) }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return finish(.blocked(ocrUnavailable)) }
         let visible = targetWindows.filter { $0.frame.width > 100 && $0.frame.height > 80 }
-        guard !visible.isEmpty else { return .blocked("当前桌面没有可截图的目标窗口，已跳过 OCR") }
-        guard visible.count <= 6 else { return .blocked("目标窗口过多，已跳过 OCR") }
+        guard !visible.isEmpty else { return finish(.blocked("当前桌面没有可截图的目标窗口，已跳过 OCR")) }
+        guard visible.count <= 6 else { return finish(.blocked("目标窗口过多，已跳过 OCR")) }
         var skippedCovered = false
-        if visible.allSatisfy({ $0.desktopState(in: onDesktop, frontmostPID: pid).isCovered }) { return .blocked(ocrUnavailable) }
-        guard CGPreflightScreenCaptureAccess() else { return .blocked("文字识别需要屏幕录制权限；授权后可能需退出重开") }
+        if visible.allSatisfy({ $0.desktopState(in: onDesktop, frontmostPID: pid).isCovered }) { return finish(.blocked(ocrUnavailable)) }
+        guard CGPreflightScreenCaptureAccess() else {
+            return finish(mode == .ocrOnly ? .pauseRun("屏幕录制权限已失效") : .blocked("文字识别需要屏幕录制权限；授权后可能需退出重开"))
+        }
         do {
             for record in visible {
                 func currentState() -> DesktopWindowState? {
@@ -339,11 +484,13 @@ actor Detector {
                           Self.sameFrame(current.frame, record.frame) else { return nil }
                     return current.desktopState(in: records, frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier)
                 }
-                guard permit.isActive(), target.matches(pid) else { return .blocked("已暂停或目标应用身份改变") }
+                guard permit.isActive() else { return finish(.blocked("已暂停")) }
+                guard target.matches(pid) else { return finish(.pauseRun("目标应用身份改变")) }
                 guard currentState()?.allows(.ocr) == true else { skippedCovered = true; continue }
                 let image = try await ScreenshotCapture.image(in: record.frame)
                 let regions = try Self.recognize(image)
-                guard permit.isActive(), target.matches(pid) else { return .blocked("已暂停或目标应用身份改变") }
+                guard permit.isActive() else { return finish(.blocked("已暂停")) }
+                guard target.matches(pid) else { return finish(.pauseRun("目标应用身份改变")) }
                 guard let state = currentState(), state.allows(.ocr) else { skippedCovered = true; continue }
                 switch OCRMatcher.plan(regions, rules: rules, frame: record.frame) {
                 case .found(let plan):
@@ -360,19 +507,24 @@ actor Detector {
                     candidates.consider(candidate(plan, frame: record.frame, method: .ocr, identity: identity,
                                                   window: nil, controls: controls, desktopState: state))
                 case .unsafe(let message): unsafe = unsafe ?? message
-                case .absent: break
+                case .absent:
+                    let texts = regions.filter { $0.confidence >= 0.4 }.map(\.text)
+                    if !texts.isEmpty, !rules.hasContext(texts), !rules.hasDeny(texts) {
+                        emptyWindows.append(PromptWindowIdentity(pid: pid, cgWindowID: record.id))
+                    } else { uncertainAbsence = true }
                 }
             }
-            if let first = candidates.first { return .found(first, skipped: candidates.skipped) }
-            if let unsafe { return .blocked(unsafe) }
-            if skippedCovered { return .blocked(ocrUnavailable) }
-            return .absent("等待完整电脑控制提示、允许选项和拒绝按钮", axConfirmed: mode != .ocrOnly && !incomplete)
-        } catch { return .blocked(error.localizedDescription) }
+            if !candidates.values.isEmpty { return finish(.found(candidates.values)) }
+            if let unsafe { return finish(.blocked(unsafe)) }
+            if skippedCovered { return finish(.blocked(ocrUnavailable)) }
+            if uncertainAbsence { return finish(.blocked("授权提示信息不完整，等待重新校验")) }
+            return finish(.absent("等待完整电脑控制提示、允许选项和拒绝按钮", axConfirmed: mode != .ocrOnly && !incomplete))
+        } catch { return finish(.blocked(error.localizedDescription)) }
     }
 
     func perform(_ candidate: Candidate, rules: ApprovalRules, permit: RunPermit) async -> ApprovalReport {
         if candidate.method == .ocr, Date().timeIntervalSince(candidate.capturedAt) >= 3 {
-            return ApprovalReport(error: "截图识别结果过期，已跳过")
+            return ApprovalReport(abort: .skipCard("截图识别结果过期"))
         }
         let operations = ApprovalOperations(
             validate: { try await self.validatePrompt(candidate, rules: rules, permit: permit) },
@@ -588,7 +740,7 @@ actor Detector {
             }
             try check(candidate, permit: permit)
             let error = AXUIElementPerformAction(reference, kAXPressAction as CFString)
-            guard error == .success else { throw ApprovalFailure("AXPress 未成功（\(error.rawValue)）；当前已暂停") }
+            guard error == .success else { throw ApprovalFailure("AXPress 未成功（\(error.rawValue)），结果未获确认") }
         } else {
             guard let cgID = candidate.promptID.cgWindowID,
                   WindowRecord.isTopmost(menu ? nil : cgID, pid: candidate.pid, at: control.center),

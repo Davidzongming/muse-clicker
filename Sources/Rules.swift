@@ -121,12 +121,9 @@ struct PromptWindowIdentity: Hashable {
 }
 
 struct WindowCandidates<Value> {
-    private(set) var first: Value?
-    private(set) var skipped = 0
+    private(set) var values: [Value] = []
 
-    mutating func consider(_ candidate: Value) {
-        if first == nil { first = candidate } else { skipped += 1 }
-    }
+    mutating func consider(_ candidate: Value) { values.append(candidate) }
 }
 
 enum PromptPlanner {
@@ -191,9 +188,6 @@ enum OCRMatcher {
     static func screenRect(for region: TextRegion, in frame: CGRect) -> CGRect {
         CGRect(x: frame.minX + region.rect.minX * frame.width, y: frame.minY + (1 - region.rect.maxY) * frame.height,
                width: region.rect.width * frame.width, height: region.rect.height * frame.height)
-    }
-    static func screenPoint(for region: TextRegion, in frame: CGRect) -> CGPoint {
-        let rect = screenRect(for: region, in: frame); return CGPoint(x: rect.midX, y: rect.midY)
     }
     static func controls(_ regions: [TextRegion], in frame: CGRect, rules: ApprovalRules) -> [ApprovalControl] {
         regions.enumerated().compactMap { index, region in
@@ -265,11 +259,12 @@ enum OCRMenuMatcher {
 
 struct ApprovalFailure: Error, LocalizedError {
     let message: String
-    init(_ message: String) { self.message = message }
+    let global: Bool
+    init(_ message: String, global: Bool = false) { self.message = message; self.global = global }
     var errorDescription: String? { message }
 }
 
-struct OCRFrameFailure: Error, LocalizedError {
+struct ScanFrameFailure: Error, LocalizedError {
     let message: String
     init(_ message: String) { self.message = message }
     var errorDescription: String? { message }
@@ -287,6 +282,12 @@ struct ApprovalOperations {
 }
 
 struct ApprovalReport {
+    enum Abort {
+        case skipCard(String)
+        case pauseRun(String)
+
+    }
+
     struct SkippedFrame {
         let message: String
         let primaryWasSent: Bool
@@ -294,7 +295,7 @@ struct ApprovalReport {
 
     var choice: ApprovalChoice?
     var logs: [String] = []
-    var error: String?
+    var abort: Abort?
     var skippedFrame: SkippedFrame?
 }
 
@@ -350,26 +351,91 @@ enum ApprovalWorkflow {
             try await operations.validate()
             try await operations.fallback()
             report.choice = .task
-        } catch let failure as OCRFrameFailure {
+        } catch let failure as ScanFrameFailure {
             report.skippedFrame = ApprovalReport.SkippedFrame(message: failure.message, primaryWasSent: primaryWasSent)
-        } catch { report.error = error.localizedDescription }
+        } catch let failure as ApprovalFailure {
+            report.abort = failure.global ? .pauseRun(failure.message) : .skipCard(failure.message)
+        } catch { report.abort = .skipCard(error.localizedDescription) }
         return report
     }
 }
 
 struct DetectionGate {
+    private struct WindowHold {
+        let method: DetectionMethod
+        let clickedAt: TimeInterval?
+        var wasSkipped = false
+        var emptyCount = 0
+    }
+
     private var previous: String?
     private var observations = 0
     private var absentCount = 0
     private var axAbsentCount = 0
-    private var latched: [PromptWindowIdentity: DetectionMethod] = [:]
-    mutating func observe(_ key: String, promptID: PromptWindowIdentity) -> Bool {
+    private var latched: [PromptWindowIdentity: WindowHold] = [:]
+    // Called only for a complete, compliant prompt returned by inspection.
+    mutating func observe(_ key: String, promptID: PromptWindowIdentity,
+                          now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+                          onTimeoutRelease: () -> Void = {}) -> Bool {
         absentCount = 0
         axAbsentCount = 0
+        let expired = latched.filter { window, hold in
+            guard window.mayReferToSameWindow(as: promptID), !hold.wasSkipped,
+                  let clickedAt = hold.clickedAt else { return false }
+            return now - clickedAt > 25
+        }
+        if !expired.isEmpty {
+            for window in expired.keys { latched.removeValue(forKey: window) }
+            // The current compliant observation is the first of a new stable pair.
+            previous = nil
+            observations = 0
+            onTimeoutRelease()
+        }
         if previous == key { observations += 1 } else { previous = key; observations = 1 }
         return observations >= 2 && !latched.keys.contains { $0.mayReferToSameWindow(as: promptID) }
     }
-    mutating func clicked(_ key: PromptWindowIdentity, method: DetectionMethod) { latched[key] = method }
+    mutating func clicked(_ key: PromptWindowIdentity, method: DetectionMethod,
+                          now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        latched[key] = WindowHold(method: method, clickedAt: now)
+    }
+
+    mutating func skipCard(_ key: PromptWindowIdentity, method: DetectionMethod) {
+        // The attempt is over. Keep a separate skip marker until the card is confirmed gone.
+        // An AX timeout may have performed an action even if its result was an error.
+        latched[key] = WindowHold(method: method, clickedAt: nil, wasSkipped: true)
+        interrupted()
+    }
+
+    // Prefer a window that has not already been handled. If all have holds,
+    // observe the first non-skipped candidate so its normal timeout can run.
+    func nextCandidate<T>(_ candidates: [T], window: (T) -> PromptWindowIdentity) -> T? {
+        candidates.first { candidate in
+            !latched.keys.contains { $0.mayReferToSameWindow(as: window(candidate)) }
+        } ?? candidates.first { !isSkipping(window($0)) }
+    }
+
+    func isSkipping(_ prompt: PromptWindowIdentity) -> Bool {
+        latched.contains { $0.value.wasSkipped && $0.key.mayReferToSameWindow(as: prompt) }
+    }
+
+    mutating func suspend() {
+        interrupted()
+        observeEmptyWindows([])
+    }
+
+    mutating func observeEmptyWindows(_ evidence: [PromptWindowIdentity]) {
+        for (key, previousHold) in latched {
+            var hold = previousHold
+            let exists = evidence.contains { empty in
+                guard empty.pid == key.pid else { return false }
+                if hold.method == .accessibility, let ax = key.accessibilityID { return empty.accessibilityID == ax }
+                if hold.method == .ocr, let cg = key.cgWindowID { return empty.cgWindowID == cg }
+                return false
+            }
+            hold.emptyCount = exists ? hold.emptyCount + 1 : 0
+            latched[key] = hold.emptyCount < 2 ? hold : nil
+        }
+    }
     mutating func skipFrame(_ key: PromptWindowIdentity, primaryWasSent: Bool) {
         // Only release a latch when the current operation sent no input at all.
         if !primaryWasSent { latched.removeValue(forKey: key) }
@@ -382,7 +448,7 @@ struct DetectionGate {
             latched.removeAll()
         } else if absentCount >= 2 {
             // OCR cannot confirm that an AX prompt in another Space disappeared.
-            latched = latched.filter { $0.value == .accessibility }
+            latched = latched.filter { $0.value.method == .accessibility }
         }
     }
     mutating func interrupted() { previous = nil; observations = 0; absentCount = 0; axAbsentCount = 0 }

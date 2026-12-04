@@ -19,6 +19,9 @@ xcrun swiftc -swift-version 5 -parse-as-library -module-cache-path "$MODULE_CACH
 xcrun swiftc -swift-version 5 -parse-as-library -module-cache-path "$MODULE_CACHE" \
     Sources/Rules.swift Sources/RuntimeLog.swift Checks/CrossSpaceChecks.swift -o .build/cross-space-check
 .build/cross-space-check
+xcrun swiftc -swift-version 5 -parse-as-library -module-cache-path "$MODULE_CACHE" \
+    Sources/Rules.swift Sources/SettingsChange.swift Sources/RunState.swift Checks/RunStateChecks.swift -o .build/run-state-check
+.build/run-state-check
 plutil -lint Resources/Info.plist
 if [ -d 'dist/Muse Clicker.app' ]; then
     source ./signing/identity.sh
