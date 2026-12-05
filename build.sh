@@ -13,7 +13,7 @@ mkdir -p "$MODULE_CACHE" "$TASK_ROOT/dist"
 stage="$(mktemp -d "$BUILD_DIR/package.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 staged_app="$stage/Muse Clicker.app"
-mkdir -p "$staged_app/Contents/MacOS"
+mkdir -p "$staged_app/Contents/MacOS" "$staged_app/Contents/Resources"
 SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
 # Both slices use only system frameworks; the installed app needs no Xcode or package manager.
 for ARCH in arm64 x86_64; do
@@ -26,6 +26,7 @@ done
 xcrun lipo -create "$BUILD_DIR/MuseClicker-arm64" "$BUILD_DIR/MuseClicker-x86_64" \
     -output "$staged_app/Contents/MacOS/MuseClicker"
 cp Resources/Info.plist "$staged_app/Contents/Info.plist"
+cp Resources/AppIcon.icns "$staged_app/Contents/Resources/AppIcon.icns"
 codesign --force --sign "$SIGNING_IDENTITY" --keychain "$LOGIN_KEYCHAIN" --identifier "$SIGNING_BUNDLE_ID" \
     --timestamp=none --requirements "=designated => $SIGNING_REQUIREMENT" "$staged_app"
 verify_app_signature "$staged_app"

@@ -20,12 +20,52 @@ struct RulesChecks {
         check(!rules.hasContext(["Your assistant wants to control your ..."]), "Truncated unrelated text insufficient")
         check(!ApprovalRules(buttonLabels: [], contextPhrases: []).isValid, "No empty matching rules")
 
+        // Cover the six observed English variants, plus the full background-task card.
+        let observedContexts = [
+            "Your assistant wants to use computer control.",
+            "Your assistant wants to control the computer.",
+            "Your assistant wants to take control of your computer.",
+            "Your assistant wants to control your computer.",
+            "Your assistant wants to control your computer to perform actions you requested.",
+            "Your assistant wants to control your computer to complete your request.",
+            "Your assistant wants to control the computer.\n此任务来自 Muse 后台工作。"
+        ]
+        for (index, text) in observedContexts.enumerated() {
+            check(rules.hasContext([text]), "Observed English context \(index + 1)")
+            check(rules.hasContext(text.uppercased().components(separatedBy: " ")),
+                  "Observed context survives case changes and separate OCR regions \(index + 1)")
+            check(rules.hasContext([text.replacingOccurrences(of: " ", with: "\n\u{200B}")]),
+                  "Observed context survives wrapping and zero-width spaces \(index + 1)")
+        }
+        for text in ["控制你的电脑", "控制您的电脑", "控制你的计算机", "控制您的计算机"] {
+            check(rules.hasContext([text]), "Existing Chinese context: \(text)")
+            check(rules.hasContext(text.map { String($0) }), "Chinese context across OCR regions: \(text)")
+        }
+        for text in [
+            "Your assistant wants to use computer.",
+            "Your assistant wants to control the microphone.",
+            "Your assistant wants to take control of your ...",
+            "此任务来自 Muse 后台工作。"
+        ] {
+            check(!rules.hasContext([text]), "Incomplete or unrelated context remains rejected: \(text)")
+        }
+        let customRules = ApprovalRules(contextPhrases: ["custom request text"])
+        check(customRules.hasContext(["Custom request text"]), "Custom context phrases still apply")
+        check(!customRules.hasContext([observedContexts[0]]), "Defaults do not override custom context phrases")
+
         func region(_ text: String, _ x: CGFloat, _ y: CGFloat, _ width: CGFloat = 0.3, _ confidence: Float = 0.99) -> TextRegion {
             TextRegion(text: text, rect: CGRect(x: x, y: y, width: width, height: 0.035), confidence: confidence)
         }
         let allow = region("此任务内允许", 0.08, 0.04)
         let deny = region("拒绝", 0.52, 0.04, 0.12)
         let context = region("Yo wants to control your computer", 0.08, 0.29, 0.8)
+        for (index, text) in observedContexts.enumerated() {
+            let observed = region(text, 0.08, 0.29, 0.8)
+            check(OCRMatcher.match([allow, deny, observed], rules: rules) != nil,
+                  "Observed English context reaches OCR prompt matching \(index + 1)")
+            check(OCRMatcher.match([allow, observed], rules: rules) == nil,
+                  "Observed English context still requires Deny \(index + 1)")
+        }
         check(OCRMatcher.match([allow, deny, context], rules: rules) != nil, "Complete prompt")
         check(OCRMatcher.match([allow, deny, region("wants to control your computer to", 0.08, 0.29, 0.8, 0.5)], rules: rules) != nil,
               "Real mixed-language screenshot context has confidence 0.5")

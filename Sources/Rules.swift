@@ -14,7 +14,17 @@ func coordinateKey(_ coordinate: CGFloat) -> String {
 
 struct ApprovalRules: Equatable, Sendable {
     var buttonLabels = ["此任务内允许", "Allow for this task", "Allow in this task"]
-    var contextPhrases = ["wants to control your computer", "控制你的电脑", "控制您的电脑", "控制你的计算机", "控制您的计算机"]
+    // Match the observed request cores regardless of assistant spelling or trailing task text.
+    var contextPhrases = [
+        "wants to control your computer",
+        "wants to use computer control",
+        "wants to control the computer",
+        "wants to take control of your computer",
+        "控制你的电脑",
+        "控制您的电脑",
+        "控制你的计算机",
+        "控制您的计算机"
+    ]
     static let alwaysLabels = ["始终允许", "Always Allow"]
     static let denyLabels = ["拒绝", "Deny", "Don't allow", "Don’t allow", "不允许"]
     static let chevrons = ["⌄", "▾", "▼", "˅", "⌵", "∨"]

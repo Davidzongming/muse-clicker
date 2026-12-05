@@ -84,13 +84,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     private func buildWindow() {
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 820),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 840),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = "Muse Clicker · 授权点击助手"
-        window.contentMinSize = NSSize(width: 720, height: 770)
+        window.contentMinSize = NSSize(width: 760, height: 820)
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
+        window.titlebarAppearsTransparent = true
+        window.backgroundColor = MusePalette.canvas
         guard let content = window.contentView else { return }
 
         let stack = column([
@@ -99,17 +101,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             makeRulesSection(),
             makePermissionsSection(),
             makeActivitySection(),
-            label("本地处理，不上传或保存截图。关闭窗口后仍在菜单栏。再次启动时恢复上次的布防模式。", size: 11)
-        ])
-        pin(stack, to: content, horizontal: 24, vertical: 16)
+            note("本地处理，不上传或保存截图。关闭窗口后仍在菜单栏。再次启动时恢复上次的布防模式。")
+        ], spacing: 12)
+        pin(stack, to: content, horizontal: 24, vertical: 18)
     }
 
     private func makeHeader() -> NSView {
+        let appIcon = NSImageView(image: NSImage(named: NSImage.applicationIconName) ?? NSImage())
+        appIcon.imageScaling = .scaleProportionallyUpOrDown
+        appIcon.setAccessibilityElement(false)
+        NSLayoutConstraint.activate([
+            appIcon.widthAnchor.constraint(equalToConstant: 48),
+            appIcon.heightAnchor.constraint(equalToConstant: 48)
+        ])
         let title = label("Muse Clicker")
-        title.font = .systemFont(ofSize: 26, weight: .semibold)
-        let heading = row([title, NSView(), statusBadge])
-        let subtitle = label("辅助功能可检测其他桌面的窗口。文字识别仅用于当前桌面前台且未被遮挡的窗口。", size: 12)
-        return column([heading, subtitle], spacing: 6)
+        title.font = .systemFont(ofSize: 27, weight: .bold)
+        let heading = row([appIcon, title, NSView(), statusBadge])
+        let subtitle = note("辅助功能可检测其他桌面的窗口。文字识别仅用于当前桌面前台且未被遮挡的窗口。", size: 12)
+        return column([heading, subtitle], spacing: 8)
     }
 
     private func makeTargetSection() -> NSView {
@@ -121,11 +130,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let choose = button("选择应用…", #selector(chooseApplication))
         let refresh = button("刷新列表", #selector(refreshApps))
 
-        targetLabel.font = .systemFont(ofSize: 11)
+        runningApps.heightAnchor.constraint(greaterThanOrEqualToConstant: 28).isActive = true
+        targetLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         targetLabel.textColor = .secondaryLabelColor
         targetLabel.lineBreakMode = .byTruncatingMiddle
         targetLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        return section("目标应用", [
+        return section("目标应用", symbol: "app.dashed", [
             row([runningApps, refresh, choose]),
             targetLabel
         ])
@@ -140,9 +150,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         dryRun.target = self
         dryRun.action = #selector(settingsChanged)
 
-        let help = label("优先始终允许 → 下拉里的始终允许 → 此任务内允许。上方按钮文字只配置最后的回退项。", size: 11)
-        return section("识别规则", [
-            row([label("识别方式"), methodPopup, dryRun, NSView()]),
+        let help = note("优先始终允许 → 下拉里的始终允许 → 此任务内允许。上方按钮文字只配置最后的回退项。")
+        let methodLabel = label("识别方式", size: 12)
+        methodLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        methodLabel.widthAnchor.constraint(equalToConstant: 192).isActive = true
+        return section("识别规则", symbol: "slider.horizontal.3", [
+            row([methodLabel, methodPopup, NSView()]),
+            dryRun,
             ruleEditor("允许按钮文字", hint: "多个写法用 | 分隔，完整匹配", field: buttonField),
             ruleEditor("电脑控制说明", hint: "多个写法用 | 分隔，至少匹配一项", field: contextField),
             help
@@ -150,9 +164,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     private func ruleEditor(_ title: String, hint: String, field: NSTextField) -> NSView {
-        let caption = column([label(title), label(hint, size: 11)], spacing: 2)
-        caption.widthAnchor.constraint(equalToConstant: 176).isActive = true
+        let name = label(title, size: 12)
+        name.font = .systemFont(ofSize: 12, weight: .medium)
+        let caption = column([name, note(hint)], spacing: 4)
+        caption.widthAnchor.constraint(equalToConstant: 192).isActive = true
         field.font = .systemFont(ofSize: 12)
+        field.bezelStyle = .roundedBezel
+        field.heightAnchor.constraint(greaterThanOrEqualToConstant: 30).isActive = true
         field.delegate = self
         field.setAccessibilityLabel(title)
         field.setAccessibilityHelp(hint)
@@ -163,14 +181,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let ax = button("授权辅助功能", #selector(requestAccessibility))
         let screen = button("授权屏幕录制", #selector(requestScreenCapture))
         let refresh = button("刷新权限", #selector(updatePermissions))
-        let options = row([ax, screen, refresh, NSView(), accessibilityStatus, recordingStatus])
+        let options = row([ax, screen, refresh, NSView()])
+        let permissions = row([accessibilityStatus, recordingStatus, NSView()])
         loginToggle.target = self
         loginToggle.action = #selector(loginPreferenceChanged)
         loginStatus.font = .systemFont(ofSize: 11)
         loginStatus.textColor = .secondaryLabelColor
         loginStatus.lineBreakMode = .byTruncatingTail
         loginStatus.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        return section("权限状态", [options, row([loginToggle, loginStatus])])
+        return section("权限状态", symbol: "lock.shield", [permissions, options, row([loginToggle, loginStatus])])
     }
 
     private func makeActivitySection() -> NSView {
@@ -178,12 +197,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         startButton.action = #selector(start)
         startButton.bezelStyle = .rounded
         startButton.hasDestructiveAction = false
+        startButton.bezelColor = .systemIndigo
+        startButton.controlSize = .large
+        startButton.font = .systemFont(ofSize: 13, weight: .semibold)
         stopButton.target = self
         stopButton.action = #selector(pause)
         stopButton.bezelStyle = .rounded
         stopButton.isEnabled = false
         let reset = button("恢复默认文字", #selector(resetRules))
-        let shortcut = label("紧急暂停  ⌃⌥⌘P", size: 12)
+        let shortcut = label("紧急暂停  ⌃⌥⌘P", size: 11)
+        shortcut.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
         let actions = row([startButton, stopButton, reset, NSView(), shortcut])
 
         stateLabel.font = .systemFont(ofSize: 13, weight: .medium)
@@ -193,12 +216,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
         let logPane = makeLogPane()
         logPane.heightAnchor.constraint(greaterThanOrEqualToConstant: 84).isActive = true
-        return section("状态与日志", [actions, stateLabel, logPane])
+        return section("状态与日志", symbol: "waveform.path", [actions, stateLabel, logPane])
     }
 
     private func makeLogPane() -> NSView {
         let surface = NSView()
-        let background = roundedSurface(fill: .unemphasizedSelectedContentBackgroundColor.withAlphaComponent(0.28), radius: 8)
+        let background = roundedSurface(fill: MusePalette.canvas, radius: 9)
         pin(background, to: surface)
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
@@ -217,7 +240,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         logView.font = font
         logView.textColor = .labelColor
         logView.defaultParagraphStyle = paragraph
-        logView.textContainerInset = NSSize(width: 10, height: 8)
+        logView.textContainerInset = NSSize(width: 12, height: 10)
         logView.autoresizingMask = [.width]
         logView.isVerticallyResizable = true
         logView.isHorizontallyResizable = false
@@ -233,15 +256,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         return surface
     }
 
-    private func section(_ title: String, _ views: [NSView]) -> NSView {
+    private func section(_ title: String, symbol: String, _ views: [NSView]) -> NSView {
         let container = NSView()
-        let background = roundedSurface(fill: .controlBackgroundColor, radius: 10)
+        let background = roundedSurface(fill: MusePalette.card, radius: 14)
         pin(background, to: container)
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        icon.symbolConfiguration = .init(pointSize: 13, weight: .semibold)
+        icon.contentTintColor = .systemIndigo
+        icon.setAccessibilityElement(false)
+        icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
         let heading = label(title)
-        heading.font = .systemFont(ofSize: 14, weight: .semibold)
-        let body = column([heading] + views)
-        pin(body, to: container, horizontal: 14, vertical: 12)
+        heading.font = .systemFont(ofSize: 13, weight: .semibold)
+        let headingRow = row([icon, heading, NSView()])
+        headingRow.spacing = 7
+        let body = column([headingRow] + views, spacing: 9)
+        pin(body, to: container, horizontal: 16, vertical: 12)
         return container
+    }
+
+    private func note(_ text: String, size: CGFloat = 11) -> NSTextField {
+        let view = NSTextField(wrappingLabelWithString: text)
+        view.font = .systemFont(ofSize: size)
+        view.textColor = .secondaryLabelColor
+        view.setContentCompressionResistancePriority(.required, for: .vertical)
+        return view
     }
 
     private func column(_ views: [NSView], spacing: CGFloat = 12) -> NSStackView {
@@ -767,6 +806,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 }
 
 @MainActor
+private enum MusePalette {
+    static let canvas = adaptive(
+        NSColor(srgbRed: 0.96, green: 0.96, blue: 0.985, alpha: 1),
+        NSColor(srgbRed: 0.095, green: 0.095, blue: 0.125, alpha: 1))
+    static let card = adaptive(.white,
+        NSColor(srgbRed: 0.14, green: 0.14, blue: 0.18, alpha: 1))
+    static let border = adaptive(
+        NSColor(srgbRed: 0.86, green: 0.86, blue: 0.91, alpha: 1),
+        NSColor(srgbRed: 0.25, green: 0.25, blue: 0.32, alpha: 1))
+
+    private static func adaptive(_ light: NSColor, _ dark: NSColor) -> NSColor {
+        NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+        }
+    }
+}
+
+@MainActor
 private func pin(_ view: NSView, to parent: NSView, horizontal: CGFloat = 0, vertical: CGFloat = 0) {
     view.translatesAutoresizingMaskIntoConstraints = false
     parent.addSubview(view)
@@ -784,7 +841,7 @@ private func roundedSurface(fill: NSColor, radius: CGFloat, borderWidth: CGFloat
     box.boxType = .custom
     box.titlePosition = .noTitle
     box.borderWidth = borderWidth
-    box.borderColor = .separatorColor
+    box.borderColor = MusePalette.border
     box.cornerRadius = radius
     box.fillColor = fill
     return box
@@ -825,7 +882,7 @@ private final class StatusBadge: NSView {
         row.alignment = .centerY
         row.spacing = 6
         pin(background, to: self)
-        pin(row, to: self, horizontal: 10, vertical: 5)
+        pin(row, to: self, horizontal: 12, vertical: 7)
         update(mode)
     }
 
@@ -858,7 +915,9 @@ private final class PermissionIndicator: NSView {
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 5
-        pin(row, to: self)
+        let background = roundedSurface(fill: MusePalette.canvas, radius: 8, borderWidth: 0)
+        pin(background, to: self)
+        pin(row, to: self, horizontal: 9, vertical: 6)
     }
 
     required init?(coder: NSCoder) { return nil }
