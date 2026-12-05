@@ -158,8 +158,11 @@ struct RulesChecks {
             check(!observe("empty once", at: 601, in: window), "One empty frame cannot release clicked hold")
             check(!observe("empty once", at: 602, in: window), "Clicked hold survives a single empty frame")
             timed.observeEmptyWindows([window])
-            check(!observe("empty twice", at: 603, in: window), "Empty-window release still starts with first observation")
-            check(observe("empty twice", at: 604, in: window), "Original empty-window path can release before timeout")
+            check(!observe("seen again", at: 603, in: window), "A positive sighting breaks the empty-window streak")
+            timed.observeEmptyWindows([window])
+            timed.observeEmptyWindows([window])
+            check(!observe("empty twice", at: 604, in: window), "Confirmed empty-window release starts with first observation")
+            check(observe("empty twice", at: 605, in: window), "Two consecutive empty windows release before timeout")
 
             timed = DetectionGate()
             timed.clicked(window, method: method, now: 700)
@@ -191,9 +194,9 @@ struct RulesChecks {
                                onReclickLimit: { limits += 1 }, onTimeoutRelease: { releases += 1 })
             }
             func click(_ content: String = "card A", in prompt: PromptWindowIdentity? = nil) {
-                capped.clicked(prompt ?? window, method: method, contentKey: content, now: now)
+                capped.clicked(prompt ?? window, method: method, now: now)
                 now += 0.2
-                capped.clicked(prompt ?? window, method: method, contentKey: content, now: now)
+                capped.clicked(prompt ?? window, method: method, now: now)
             }
             func exhaustRetries(_ content: String = "card A") {
                 for retry in 1...5 {
@@ -221,21 +224,21 @@ struct RulesChecks {
                   "A capped window does not starve a new window")
             check(!sample(in: other) && sample(in: other), "Another identity with identical content is eligible")
 
-            check(!sample("card B") && sample("card B"), "New content in the same window starts a fresh card")
-            click("card B")
-            exhaustRetries("card B")
-            now += 26
-            check(!sample("card B") && limits == 2, "The new card gets its own initial click plus five retries")
-            check(!sample() && limits == 2, "Returning to old content preserves its exhausted budget and single log")
+            check(!sample("changed window text") && !sample("changed window text") && limits == 1,
+                  "Content drift cannot create a fresh card budget without confirmed disappearance")
+            check(!sample() && limits == 1, "Returning content retains the same single cap log")
 
             capped.observeEmptyWindows([window])
             check(!sample(), "One verified empty window cannot clear a cap")
             capped.observeEmptyWindows([window])
-            check(!sample() && sample(), "Two verified empty windows clear counts for the next card")
+            check(!sample(), "Empty observations separated by a hit cannot clear a cap")
+            capped.observeEmptyWindows([window])
+            capped.observeEmptyWindows([window])
+            check(!sample() && sample(), "Two consecutive verified empty windows clear counts for the next card")
             click()
             exhaustRetries()
             now += 26
-            check(!sample() && limits == 3, "Disappearance restores all five re-clicks and a new cap log")
+            check(!sample() && limits == 2, "Disappearance restores all five re-clicks and a new cap log")
             capped.absent(axConfirmed: false)
             capped.absent(axConfirmed: false)
             check((!sample() && sample()) == (method == .ocr), "OCR absence clears only OCR retry budgets")
@@ -245,13 +248,77 @@ struct RulesChecks {
             click()
             exhaustRetries()
             now += 26
-            check(!sample() && limits == 4, "Global disappearance also restores the full budget")
+            check(!sample() && limits == 3, "Global disappearance also restores the full budget")
 
             let beforeSkipReleases = releases
             capped.skipCard(window, method: method)
             now += 1_000_000_000
-            check(!sample("new skipped content") && !sample("new skipped content") && limits == 4 && releases == beforeSkipReleases,
+            check(!sample("new skipped content") && !sample("new skipped content") && limits == 3 && releases == beforeSkipReleases,
                   "Skipped cards retain quarantine without timeout releases or cap logs")
+        }
+
+        // Mirror the reported covered-window sequence for 13 would-be attempts, with drifting
+        // AX metadata, isolated empty snapshots, unavailable OCR and arbitrarily long gaps.
+        for method in [DetectionMethod.accessibility, .ocr] {
+            let window = PromptWindowIdentity(pid: 55, accessibilityID: 75, cgWindowID: 85)
+            let other = PromptWindowIdentity(pid: 55, accessibilityID: 76, cgWindowID: 86)
+            var flickering = DetectionGate()
+            var clicks = 0
+            var releases = 0
+            var limits = 0
+            for cycle in 0..<13 {
+                flickering.observeEmptyWindows([window]) // one transient empty snapshot is insufficient
+                flickering.observeEmptyWindows([])       // the next incomplete scan supplies no evidence
+                flickering.interrupted()                // "等待 AX 命中" / blocked OCR
+                flickering.absent(axConfirmed: false)
+                if method == .accessibility { flickering.absent(axConfirmed: false) }
+                flickering.interrupted()
+                let now = TimeInterval(100 + cycle * 90)
+                let content = "same card; volatile AX window metadata \(cycle)"
+                func sample(at now: TimeInterval) -> Bool {
+                    flickering.observe("same approval action", promptID: window, contentKey: content, now: now,
+                                       onReclickLimit: { limits += 1 }, onTimeoutRelease: { releases += 1 })
+                }
+                check(!sample(at: now), "Every hit after a gap needs a fresh stable pair, cycle \(cycle)")
+                let ready = sample(at: now + 1)
+                check(ready == (cycle < 6), "A flickering card permits exactly one initial click plus five retries")
+                if ready {
+                    flickering.clicked(window, method: method, now: now + 1)
+                    flickering.clicked(window, method: method, now: now + 2)
+                    clicks += 1
+                }
+            }
+            check(clicks == 6 && releases == 5 && limits == 1,
+                  "13 flickering cycles retain one budget, stop at six total clicks and log the cap once")
+            flickering.observeEmptyWindows([other])
+            flickering.observeEmptyWindows([other])
+            check(!flickering.observe("same", promptID: window, contentKey: "further drift", now: 10_000,
+                                     onReclickLimit: { limits += 1 }) && limits == 1,
+                  "Another window's absence cannot reset the cap or its log marker")
+            flickering.observeEmptyWindows([window])
+            flickering.observeEmptyWindows([window])
+            check(!flickering.observe("same", promptID: window, now: 10_001) &&
+                  flickering.observe("same", promptID: window, now: 10_002),
+                  "The same window is eligible again only after confirmed disappearance")
+        }
+
+        // The production content key excludes whole-window text, AX IDs, child order and position.
+        do {
+            let first = ApprovalControl(id: "ax-original", label: "Allow for this task",
+                                        rect: CGRect(x: 10, y: 10, width: 80, height: 20))
+            let changed = ApprovalControl(id: "ax-rebuilt", label: "ALLOW FOR THIS TASK",
+                                          rect: CGRect(x: 300, y: 200, width: 80, height: 20))
+            let deny = ApprovalControl(id: "deny", label: "Deny", rect: CGRect(x: 400, y: 200, width: 80, height: 20))
+            func content(_ control: ApprovalControl, texts: [String]) -> String? {
+                PromptPlanner.select(controls: [control, deny], texts: texts, rules: rules).plan?.contentKey
+            }
+            let originalTexts = ["Your assistant wants to control your computer", "Deny", "ax-id-1", "10:24:34"]
+            let changingTexts = ["10:36:57", "ax-id-2", "Deny", "Your assistant wants to control your computer"]
+            check(ApprovalRules.normalize(originalTexts.joined()) != ApprovalRules.normalize(changingTexts.joined()),
+                  "Regression fixture reproduces the old whole-window fingerprint drift")
+            check(content(first, texts: originalTexts) != nil &&
+                  content(first, texts: originalTexts) == content(changed, texts: changingTexts),
+                  "Validated approval content stays identical despite unrelated text, order, AX IDs and geometry")
         }
 
         // A failure known to have sent no input refunds only that attempt, retaining prior retries.
@@ -265,18 +332,18 @@ struct RulesChecks {
                              onReclickLimit: { limits += 1 })
             }
             check(!observe() && observe(), "No-input setup")
-            gate.clicked(window, method: .accessibility, contentKey: "same", now: now)
+            gate.clicked(window, method: .accessibility, now: now)
             for _ in 1...4 {
                 now += 26
                 check(!observe() && observe(), "Four real retries remain available")
-                gate.clicked(window, method: .accessibility, contentKey: "same", now: now)
+                gate.clicked(window, method: .accessibility, now: now)
             }
             now += 26
             check(!observe() && observe(), "Fifth retry is ready")
-            gate.clicked(window, method: .accessibility, contentKey: "same", now: now)
+            gate.clicked(window, method: .accessibility, now: now)
             gate.skipFrame(window, primaryWasSent: false)
             check(!observe() && observe(), "No-input failure retries after a fresh stable pair")
-            gate.clicked(window, method: .accessibility, contentKey: "same", now: now)
+            gate.clicked(window, method: .accessibility, now: now)
             now += 26
             check(!observe() && !observe() && limits == 1, "No-input recovery retains the four earlier retries")
         }

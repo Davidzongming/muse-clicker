@@ -69,6 +69,10 @@ struct ApprovalPlan: Sendable {
     var description: String {
         choice == .dropdown ? "会点：下拉里的始终允许（展开后复核；没有则关菜单，再选此任务内允许）" : "会点：\(choice.rawValue)"
     }
+    // Only validated approval options identify content; whole-window AX metadata is volatile.
+    var contentKey: String {
+        "\(choice.rawValue):\(ApprovalRules.normalize(anchor.label)):\(fallback.map { ApprovalRules.normalize($0.label) } ?? "")"
+    }
     var stableKey: String {
         "\(choice.rawValue):\(ApprovalRules.normalize(primary.label)):\(coordinateKey(primary.center.x / 6)):\(coordinateKey(primary.center.y / 6))"
     }
@@ -380,10 +384,11 @@ struct DetectionGate {
 
     private struct ReclickHistory {
         var method: DetectionMethod
-        var counts: [String: Int] = [:]
-        var loggedLimits: Set<String> = []
-        var pendingRetry = false
-        var chargedContent: String?
+        // One initial attempt plus five re-clicks until this card is confirmed gone.
+        // Neither content drift nor timeout release creates a fresh budget.
+        var attempts = 0
+        var loggedLimit = false
+        var chargedAttempt = false
         var emptyCount = 0
     }
 
@@ -407,19 +412,22 @@ struct DetectionGate {
             return now - clickedAt > 25
         }
         let content = contentKey ?? key
-        let historyKey = reclickKey(for: promptID)
-        if !isSkipping(promptID), let historyKey, var history = reclicks[historyKey],
-           !expired.isEmpty || history.pendingRetry {
-            if history.counts[content, default: 0] >= Self.reclickLimit {
-                if history.loggedLimits.insert(content).inserted { onReclickLimit() }
-                reclicks[historyKey] = history
+        // A positive sighting breaks any streak of empty-window evidence, even after a gap.
+        for window in latched.keys.filter({ $0.mayReferToSameWindow(as: promptID) }) {
+            latched[window]?.emptyCount = 0
+        }
+        if let historyKey = reclickKey(for: promptID), var history = reclicks[historyKey] {
+            history.emptyCount = 0
+            let limited = !isSkipping(promptID) && history.attempts >= 1 + Self.reclickLimit
+            if limited && !history.loggedLimit {
+                history.loggedLimit = true
+                onReclickLimit()
+            }
+            reclicks[historyKey] = history
+            if limited {
                 previous = nil
                 observations = 0
                 return false
-            }
-            if !expired.isEmpty {
-                history.pendingRetry = true
-                reclicks[historyKey] = history
             }
         }
         if !expired.isEmpty {
@@ -443,17 +451,16 @@ struct DetectionGate {
         return reclicks.keys.first { $0.mayReferToSameWindow(as: prompt) }
     }
 
-    mutating func clicked(_ key: PromptWindowIdentity, method: DetectionMethod, contentKey: String? = nil,
+    mutating func clicked(_ key: PromptWindowIdentity, method: DetectionMethod,
                           now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         let historyKey = reclickKey(for: key) ?? key
         var history = reclicks[historyKey] ?? ReclickHistory(method: method)
-        let content = contentKey ?? previousContent ?? ""
-        // Called before input and again on success. A new card starts with a free initial click.
-        let isReclick = history.pendingRetry && history.counts[content] != nil
-        history.chargedContent = isReclick ? content : nil
-        if isReclick { history.counts[content, default: 0] += 1 }
-        else if history.counts[content] == nil { history.counts[content] = 0 }
-        history.pendingRetry = false
+        // The success callback refreshes the existing latch without charging twice.
+        // Every fresh attempt uses the retained budget, independently of timeout/content changes.
+        if !latched.keys.contains(where: { $0.mayReferToSameWindow(as: key) }) {
+            history.attempts += 1
+            history.chargedAttempt = true
+        }
         history.method = method
         history.emptyCount = 0
         reclicks[historyKey] = history
@@ -484,27 +491,29 @@ struct DetectionGate {
         observeEmptyWindows([])
     }
 
+    // Both latch and budget require two consecutive positive empty-window observations.
+    // A missing window, incomplete AX read or unavailable OCR supplies no empty evidence.
+    private func hasEmptyEvidence(_ evidence: [PromptWindowIdentity], for key: PromptWindowIdentity,
+                                  method: DetectionMethod) -> Bool {
+        evidence.contains { empty in
+            guard empty.pid == key.pid else { return false }
+            if method == .accessibility, let ax = key.accessibilityID { return empty.accessibilityID == ax }
+            if method == .ocr, let cg = key.cgWindowID { return empty.cgWindowID == cg }
+            return false
+        }
+    }
+
     mutating func observeEmptyWindows(_ evidence: [PromptWindowIdentity]) {
         // Retry budgets outlive a timeout release, including the gap before the next input.
         for (key, previousHistory) in reclicks {
             var history = previousHistory
-            let exists = evidence.contains { empty in
-                guard empty.pid == key.pid else { return false }
-                if history.method == .accessibility, let ax = key.accessibilityID { return empty.accessibilityID == ax }
-                if history.method == .ocr, let cg = key.cgWindowID { return empty.cgWindowID == cg }
-                return false
-            }
+            let exists = hasEmptyEvidence(evidence, for: key, method: history.method)
             history.emptyCount = exists ? history.emptyCount + 1 : 0
             reclicks[key] = history.emptyCount < 2 ? history : nil
         }
         for (key, previousHold) in latched {
             var hold = previousHold
-            let exists = evidence.contains { empty in
-                guard empty.pid == key.pid else { return false }
-                if hold.method == .accessibility, let ax = key.accessibilityID { return empty.accessibilityID == ax }
-                if hold.method == .ocr, let cg = key.cgWindowID { return empty.cgWindowID == cg }
-                return false
-            }
+            let exists = hasEmptyEvidence(evidence, for: key, method: hold.method)
             hold.emptyCount = exists ? hold.emptyCount + 1 : 0
             latched[key] = hold.emptyCount < 2 ? hold : nil
         }
@@ -513,11 +522,9 @@ struct DetectionGate {
         // Only release a latch when the current operation sent no input at all.
         if !primaryWasSent {
             latched.removeValue(forKey: key)
-            if let historyKey = reclickKey(for: key), var history = reclicks[historyKey],
-               let content = history.chargedContent {
-                history.counts[content, default: 0] -= 1
-                history.chargedContent = nil
-                history.pendingRetry = true
+            if let historyKey = reclickKey(for: key), var history = reclicks[historyKey], history.chargedAttempt {
+                history.attempts -= 1
+                history.chargedAttempt = false
                 reclicks[historyKey] = history
             }
         }

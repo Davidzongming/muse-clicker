@@ -560,7 +560,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                     setState("仅识别 · \(location) · \(candidate.plan.description)")
                 } else if ready {
                     // Latch even a failed action: an AX timeout may have already performed the click.
-                    gate.clicked(candidate.promptID, method: candidate.method, contentKey: candidate.contentKey)
+                    gate.clicked(candidate.promptID, method: candidate.method)
                     let report = await detector.perform(candidate, rules: currentRules, permit: permit)
                     guard running, permit.isActive() else { return }
                     if let skipped = report.skippedFrame {
@@ -582,7 +582,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                         appendLog("已跳过当前授权提示，继续扫描：\(reason)")
                         setState("已跳过当前授权提示，继续扫描")
                     } else if let choice = report.choice {
-                        gate.clicked(candidate.promptID, method: candidate.method, contentKey: candidate.contentKey)
+                        gate.clicked(candidate.promptID, method: candidate.method)
                         clickCount += 1
                         appendLog("已发送点击：\(choice.rawValue) · \(candidate.method.rawValue) · 本次启动累计 \(clickCount) 次")
                         setState("已发送点击，等待提示消失；累计 \(clickCount) 次")
