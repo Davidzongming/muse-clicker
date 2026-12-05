@@ -14,11 +14,15 @@ struct SettingsSnapshot: Codable, Equatable {
 }
 
 struct SettingsChangeMonitor {
+    static let logDebounceInterval: TimeInterval = 2
     private var previous: SettingsSnapshot
+    private var pendingChanges: [(control: String, value: String)] = []
+    private var logAfter: TimeInterval?
 
     init(_ initial: SettingsSnapshot) { previous = initial }
 
-    mutating func record(_ current: SettingsSnapshot, recognitionTitle: (Int) -> String) -> String? {
+    mutating func record(_ current: SettingsSnapshot, recognitionTitle: (Int) -> String,
+                         now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> String? {
         let old = previous
         previous = current
         guard old != current else { return nil }
@@ -40,6 +44,24 @@ struct SettingsChangeMonitor {
         if old.contextText != current.contextText {
             changes.append(("电脑控制说明", Self.logText(current.contextText)))
         }
+        for change in changes {
+            if let index = pendingChanges.firstIndex(where: { $0.control == change.control }) {
+                pendingChanges[index] = change
+            } else { pendingChanges.append(change) }
+        }
+        logAfter = now + Self.logDebounceInterval
+        return Self.message(changes)
+    }
+
+    mutating func takeLog(now: TimeInterval = ProcessInfo.processInfo.systemUptime, force: Bool = false) -> String? {
+        guard let logAfter, force || now >= logAfter else { return nil }
+        let message = Self.message(pendingChanges)
+        pendingChanges.removeAll()
+        self.logAfter = nil
+        return message
+    }
+
+    private static func message(_ changes: [(control: String, value: String)]) -> String {
         let controls = changes.map(\.control).joined(separator: "、")
         let values = changes.map { "\($0.control) → \($0.value)" }.joined(separator: "；")
         return "设置已更改（\(controls)），当前暂停。\(values)"

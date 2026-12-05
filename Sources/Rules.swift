@@ -378,21 +378,49 @@ struct DetectionGate {
         var emptyCount = 0
     }
 
+    private struct ReclickHistory {
+        var method: DetectionMethod
+        var counts: [String: Int] = [:]
+        var loggedLimits: Set<String> = []
+        var pendingRetry = false
+        var chargedContent: String?
+        var emptyCount = 0
+    }
+
+    private static let reclickLimit = 5
+    private var reclicks: [PromptWindowIdentity: ReclickHistory] = [:]
     private var previous: String?
+    private var previousContent: String?
     private var observations = 0
     private var absentCount = 0
     private var axAbsentCount = 0
     private var latched: [PromptWindowIdentity: WindowHold] = [:]
     // Called only for a complete, compliant prompt returned by inspection.
-    mutating func observe(_ key: String, promptID: PromptWindowIdentity,
+    mutating func observe(_ key: String, promptID: PromptWindowIdentity, contentKey: String? = nil,
                           now: TimeInterval = ProcessInfo.processInfo.systemUptime,
-                          onTimeoutRelease: () -> Void = {}) -> Bool {
+                          onReclickLimit: () -> Void = {}, onTimeoutRelease: () -> Void = {}) -> Bool {
         absentCount = 0
         axAbsentCount = 0
         let expired = latched.filter { window, hold in
             guard window.mayReferToSameWindow(as: promptID), !hold.wasSkipped,
                   let clickedAt = hold.clickedAt else { return false }
             return now - clickedAt > 25
+        }
+        let content = contentKey ?? key
+        let historyKey = reclickKey(for: promptID)
+        if !isSkipping(promptID), let historyKey, var history = reclicks[historyKey],
+           !expired.isEmpty || history.pendingRetry {
+            if history.counts[content, default: 0] >= Self.reclickLimit {
+                if history.loggedLimits.insert(content).inserted { onReclickLimit() }
+                reclicks[historyKey] = history
+                previous = nil
+                observations = 0
+                return false
+            }
+            if !expired.isEmpty {
+                history.pendingRetry = true
+                reclicks[historyKey] = history
+            }
         }
         if !expired.isEmpty {
             for window in expired.keys { latched.removeValue(forKey: window) }
@@ -401,11 +429,34 @@ struct DetectionGate {
             observations = 0
             onTimeoutRelease()
         }
-        if previous == key { observations += 1 } else { previous = key; observations = 1 }
+        if previous == key && previousContent == content {
+            observations += 1
+        } else {
+            previous = key
+            previousContent = content
+            observations = 1
+        }
         return observations >= 2 && !latched.keys.contains { $0.mayReferToSameWindow(as: promptID) }
     }
-    mutating func clicked(_ key: PromptWindowIdentity, method: DetectionMethod,
+    private func reclickKey(for prompt: PromptWindowIdentity) -> PromptWindowIdentity? {
+        if reclicks[prompt] != nil { return prompt }
+        return reclicks.keys.first { $0.mayReferToSameWindow(as: prompt) }
+    }
+
+    mutating func clicked(_ key: PromptWindowIdentity, method: DetectionMethod, contentKey: String? = nil,
                           now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        let historyKey = reclickKey(for: key) ?? key
+        var history = reclicks[historyKey] ?? ReclickHistory(method: method)
+        let content = contentKey ?? previousContent ?? ""
+        // Called before input and again on success. A new card starts with a free initial click.
+        let isReclick = history.pendingRetry && history.counts[content] != nil
+        history.chargedContent = isReclick ? content : nil
+        if isReclick { history.counts[content, default: 0] += 1 }
+        else if history.counts[content] == nil { history.counts[content] = 0 }
+        history.pendingRetry = false
+        history.method = method
+        history.emptyCount = 0
+        reclicks[historyKey] = history
         latched[key] = WindowHold(method: method, clickedAt: now)
     }
 
@@ -434,6 +485,18 @@ struct DetectionGate {
     }
 
     mutating func observeEmptyWindows(_ evidence: [PromptWindowIdentity]) {
+        // Retry budgets outlive a timeout release, including the gap before the next input.
+        for (key, previousHistory) in reclicks {
+            var history = previousHistory
+            let exists = evidence.contains { empty in
+                guard empty.pid == key.pid else { return false }
+                if history.method == .accessibility, let ax = key.accessibilityID { return empty.accessibilityID == ax }
+                if history.method == .ocr, let cg = key.cgWindowID { return empty.cgWindowID == cg }
+                return false
+            }
+            history.emptyCount = exists ? history.emptyCount + 1 : 0
+            reclicks[key] = history.emptyCount < 2 ? history : nil
+        }
         for (key, previousHold) in latched {
             var hold = previousHold
             let exists = evidence.contains { empty in
@@ -448,7 +511,16 @@ struct DetectionGate {
     }
     mutating func skipFrame(_ key: PromptWindowIdentity, primaryWasSent: Bool) {
         // Only release a latch when the current operation sent no input at all.
-        if !primaryWasSent { latched.removeValue(forKey: key) }
+        if !primaryWasSent {
+            latched.removeValue(forKey: key)
+            if let historyKey = reclickKey(for: key), var history = reclicks[historyKey],
+               let content = history.chargedContent {
+                history.counts[content, default: 0] -= 1
+                history.chargedContent = nil
+                history.pendingRetry = true
+                reclicks[historyKey] = history
+            }
+        }
         interrupted()
     }
     mutating func absent(axConfirmed: Bool = true) {
@@ -456,9 +528,11 @@ struct DetectionGate {
         axAbsentCount = axConfirmed ? axAbsentCount + 1 : 0
         if axAbsentCount >= 2 {
             latched.removeAll()
+            reclicks.removeAll()
         } else if absentCount >= 2 {
             // OCR cannot confirm that an AX prompt in another Space disappeared.
             latched = latched.filter { $0.value.method == .accessibility }
+            reclicks = reclicks.filter { $0.value.method == .accessibility }
         }
     }
     mutating func interrupted() { previous = nil; observations = 0; absentCount = 0; axAbsentCount = 0 }

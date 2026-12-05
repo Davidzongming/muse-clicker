@@ -49,6 +49,7 @@ struct Candidate {
     let plan: ApprovalPlan
     let frame: CGRect
     let promptID: PromptWindowIdentity
+    let contentKey: String
     let window: AXUIElement?
     let capturedAt: Date
     let baselineWindows: Set<CGWindowID>
@@ -427,8 +428,9 @@ actor Detector {
         var uncertainAbsence = false
         var unsafe: String?
         func candidate(_ plan: ApprovalPlan, frame: CGRect, method: DetectionMethod, identity: PromptWindowIdentity,
-                       window: AXUIElement?, controls: [ApprovalControl], desktopState: DesktopWindowState) -> Candidate {
+                       window: AXUIElement?, controls: [ApprovalControl], texts: [String], desktopState: DesktopWindowState) -> Candidate {
             Candidate(target: target, pid: pid, method: method, plan: plan, frame: frame, promptID: identity,
+                      contentKey: ApprovalRules.normalize(texts.joined(separator: " ")),
                       window: window, capturedAt: Date(), baselineWindows: baselineCG, baselineAXWindows: baselineAX,
                       baselineControls: controls, desktopState: desktopState)
         }
@@ -452,7 +454,7 @@ actor Detector {
                         ?? DesktopWindowState(targetIsFrontmost: frontmostPID == pid, isCovered: false, isOnCurrentDesktop: false)
                     let identity = PromptWindowIdentity(pid: pid, accessibilityID: CFHash(window), cgWindowID: record?.id)
                     candidates.consider(candidate(plan, frame: frame, method: .accessibility, identity: identity,
-                                                  window: window, controls: [], desktopState: state))
+                                                  window: window, controls: [], texts: snapshot.texts, desktopState: state))
                 case .unsafe(let message): unsafe = unsafe ?? message
                 case .absent:
                     if !snapshot.texts.isEmpty, !rules.hasContext(snapshot.texts), !rules.hasDeny(snapshot.texts) {
@@ -505,7 +507,7 @@ actor Detector {
                     let axID = matchingAX.count == 1 ? matchingAX.first.map { CFHash($0) } : nil
                     let identity = PromptWindowIdentity(pid: pid, accessibilityID: axID, cgWindowID: record.id)
                     candidates.consider(candidate(plan, frame: record.frame, method: .ocr, identity: identity,
-                                                  window: nil, controls: controls, desktopState: state))
+                                                  window: nil, controls: controls, texts: regions.filter { $0.confidence >= 0.4 }.map(\.text), desktopState: state))
                 case .unsafe(let message): unsafe = unsafe ?? message
                 case .absent:
                     let texts = regions.filter { $0.confidence >= 0.4 }.map(\.text)

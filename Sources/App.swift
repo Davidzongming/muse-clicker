@@ -42,6 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private var gate = DetectionGate()
     private var observedKey: String?
     private var settingsChanges: SettingsChangeMonitor?
+    private var settingsLogTimer: Timer?
     private var clickCount = 0
     private var hotKey: EventHotKeyRef?
     private var eventHandler: EventHandlerRef?
@@ -439,6 +440,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     private func startScanning(_ mode: ArmingMode, event: String) {
+        flushSettingsChangeLog()
         permit?.cancel()
         permit = RunPermit()
         // Sleep suspends an existing run; its click locks remain while observations start afresh.
@@ -455,12 +457,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     @objc private func pause() { stop(reason: "已暂停") }
 
-    private func stop(reason: String, logWhenPaused: Bool = false) {
+    private func stop(reason: String, logWhenPaused: Bool = false, logReason: Bool = true) {
         let wasArmed = lifecycle.requestedMode != .paused
         lifecycle.requestedMode = .paused
         endScanning(reason: reason)
         gate = DetectionGate()
-        if persistState(), wasArmed || logWhenPaused { appendLog(reason) }
+        if persistState(), logReason && (wasArmed || logWhenPaused) { appendLog(reason) }
     }
 
     private func endScanning(reason: String) {
@@ -541,9 +543,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                     return
                 }
                 let skipped = candidates.count - 1
-                let ready = gate.observe(candidate.key, promptID: candidate.promptID) {
+                let ready = gate.observe(candidate.key, promptID: candidate.promptID, contentKey: candidate.contentKey,
+                                         onReclickLimit: {
+                    appendLog("已达同卡重点击上限（5 次）：停止点击此窗口内相同内容的授权提示，等待卡消失或新卡出现")
+                }, onTimeoutRelease: {
                     appendLog("门闩超时释放：当前完整合规提示已重新验证；已重置稳定观测计数，仍须两次稳定观测及原有点前复核")
-                }
+                })
                 let location = candidate.desktopState.description
                 let logKey = "\(candidate.key):\(location):\(skipped)"
                 if observedKey != logKey {
@@ -555,7 +560,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                     setState("仅识别 · \(location) · \(candidate.plan.description)")
                 } else if ready {
                     // Latch even a failed action: an AX timeout may have already performed the click.
-                    gate.clicked(candidate.promptID, method: candidate.method)
+                    gate.clicked(candidate.promptID, method: candidate.method, contentKey: candidate.contentKey)
                     let report = await detector.perform(candidate, rules: currentRules, permit: permit)
                     guard running, permit.isActive() else { return }
                     if let skipped = report.skippedFrame {
@@ -577,7 +582,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                         appendLog("已跳过当前授权提示，继续扫描：\(reason)")
                         setState("已跳过当前授权提示，继续扫描")
                     } else if let choice = report.choice {
-                        gate.clicked(candidate.promptID, method: candidate.method)
+                        gate.clicked(candidate.promptID, method: candidate.method, contentKey: candidate.contentKey)
                         clickCount += 1
                         appendLog("已发送点击：\(choice.rawValue) · \(candidate.method.rawValue) · 本次启动累计 \(clickCount) 次")
                         setState("已发送点击，等待提示消失；累计 \(clickCount) 次")
@@ -596,7 +601,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             return methodPopup.item(at: index)?.title ?? "未选择"
         }) else { return }
         startButton.title = current.detectOnly ? "开始识别" : "开始自动点击"
-        stop(reason: message, logWhenPaused: true)
+        stop(reason: message, logWhenPaused: true, logReason: false)
+        settingsLogTimer?.invalidate()
+        let timer = Timer(timeInterval: SettingsChangeMonitor.logDebounceInterval, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.flushSettingsChangeLog() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        settingsLogTimer = timer
+    }
+
+    private func flushSettingsChangeLog() {
+        settingsLogTimer?.invalidate()
+        settingsLogTimer = nil
+        if let message = settingsChanges?.takeLog(force: true) { appendLog(message) }
     }
 
     func controlTextDidChange(_ obj: Notification) { settingsChanged() }
@@ -797,6 +814,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     @objc private func quit() { NSApp.terminate(nil) }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationWillTerminate(_ notification: Notification) {
+        flushSettingsChangeLog()
         permit?.cancel()
         timer?.invalidate()
         if let hotKey { UnregisterEventHotKey(hotKey) }

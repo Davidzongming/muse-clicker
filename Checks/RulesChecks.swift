@@ -104,7 +104,7 @@ struct RulesChecks {
             var timed = DetectionGate()
             var releases = 0
             func observe(_ key: String, at now: TimeInterval, in window: PromptWindowIdentity) -> Bool {
-                timed.observe(key, promptID: window, now: now) { releases += 1 }
+                timed.observe(key, promptID: window, now: now, onTimeoutRelease: { releases += 1 })
             }
             check(!observe("same", at: 99, in: window), "Timeout setup first observation")
             check(observe("same", at: 100, in: window), "Timeout setup stable pair")
@@ -177,6 +177,110 @@ struct RulesChecks {
         check(permit.isActive(), "Fresh permit")
         permit.cancel()
         check(!permit.isActive(), "Paused worker cannot click")
+        // One initial click plus exactly five timeout re-clicks, with both pre/post-action latches.
+        for method in [DetectionMethod.accessibility, .ocr] {
+            let window = PromptWindowIdentity(pid: 50, accessibilityID: 70, cgWindowID: 80)
+            let alias = PromptWindowIdentity(pid: 50, cgWindowID: 80)
+            let other = PromptWindowIdentity(pid: 50, accessibilityID: 71, cgWindowID: 81)
+            var capped = DetectionGate()
+            var now: TimeInterval = 1_000
+            var releases = 0
+            var limits = 0
+            func sample(_ content: String = "card A", key: String = "stable", in prompt: PromptWindowIdentity? = nil) -> Bool {
+                capped.observe(key, promptID: prompt ?? window, contentKey: content, now: now,
+                               onReclickLimit: { limits += 1 }, onTimeoutRelease: { releases += 1 })
+            }
+            func click(_ content: String = "card A", in prompt: PromptWindowIdentity? = nil) {
+                capped.clicked(prompt ?? window, method: method, contentKey: content, now: now)
+                now += 0.2
+                capped.clicked(prompt ?? window, method: method, contentKey: content, now: now)
+            }
+            func exhaustRetries(_ content: String = "card A") {
+                for retry in 1...5 {
+                    now += 26
+                    check(!sample(content, in: alias), "Retry \(retry) starts with a fresh stable pair")
+                    now += 0.1
+                    check(sample(content, in: alias), "Retry \(retry) remains eligible")
+                    click(content)
+                }
+            }
+            check(!sample() && sample(), "Initial card needs a stable pair")
+            click()
+            exhaustRetries()
+            check(releases == 5 && limits == 0, "Five re-clicks exclude the initial click and completion refreshes")
+            now += 26
+            for offset in [0.0, 26.0, 1_000_000_000.0] {
+                now += offset
+                check(!sample(key: "moved", in: alias), "Movement and arbitrarily long waits cannot bypass the cap")
+            }
+            check(limits == 1 && releases == 5, "The cap logs exactly once without another timeout release")
+            capped.interrupted()
+            capped.suspend()
+            check(!sample() && limits == 1, "Incomplete inspection and sleep retain the cap")
+            check(capped.nextCandidate([window, other], window: { $0 }) == other,
+                  "A capped window does not starve a new window")
+            check(!sample(in: other) && sample(in: other), "Another identity with identical content is eligible")
+
+            check(!sample("card B") && sample("card B"), "New content in the same window starts a fresh card")
+            click("card B")
+            exhaustRetries("card B")
+            now += 26
+            check(!sample("card B") && limits == 2, "The new card gets its own initial click plus five retries")
+            check(!sample() && limits == 2, "Returning to old content preserves its exhausted budget and single log")
+
+            capped.observeEmptyWindows([window])
+            check(!sample(), "One verified empty window cannot clear a cap")
+            capped.observeEmptyWindows([window])
+            check(!sample() && sample(), "Two verified empty windows clear counts for the next card")
+            click()
+            exhaustRetries()
+            now += 26
+            check(!sample() && limits == 3, "Disappearance restores all five re-clicks and a new cap log")
+            capped.absent(axConfirmed: false)
+            capped.absent(axConfirmed: false)
+            check((!sample() && sample()) == (method == .ocr), "OCR absence clears only OCR retry budgets")
+            capped.absent()
+            capped.absent()
+            check(!sample() && sample(), "Confirmed AX disappearance clears either retry budget")
+            click()
+            exhaustRetries()
+            now += 26
+            check(!sample() && limits == 4, "Global disappearance also restores the full budget")
+
+            let beforeSkipReleases = releases
+            capped.skipCard(window, method: method)
+            now += 1_000_000_000
+            check(!sample("new skipped content") && !sample("new skipped content") && limits == 4 && releases == beforeSkipReleases,
+                  "Skipped cards retain quarantine without timeout releases or cap logs")
+        }
+
+        // A failure known to have sent no input refunds only that attempt, retaining prior retries.
+        do {
+            let window = PromptWindowIdentity(pid: 60, accessibilityID: 90)
+            var gate = DetectionGate()
+            var now: TimeInterval = 100
+            var limits = 0
+            func observe() -> Bool {
+                gate.observe("stable", promptID: window, contentKey: "same", now: now,
+                             onReclickLimit: { limits += 1 })
+            }
+            check(!observe() && observe(), "No-input setup")
+            gate.clicked(window, method: .accessibility, contentKey: "same", now: now)
+            for _ in 1...4 {
+                now += 26
+                check(!observe() && observe(), "Four real retries remain available")
+                gate.clicked(window, method: .accessibility, contentKey: "same", now: now)
+            }
+            now += 26
+            check(!observe() && observe(), "Fifth retry is ready")
+            gate.clicked(window, method: .accessibility, contentKey: "same", now: now)
+            gate.skipFrame(window, primaryWasSent: false)
+            check(!observe() && observe(), "No-input failure retries after a fresh stable pair")
+            gate.clicked(window, method: .accessibility, contentKey: "same", now: now)
+            now += 26
+            check(!observe() && !observe() && limits == 1, "No-input recovery retains the four earlier retries")
+        }
+
         print("PASS: \(count) rule, geometry, debounce, and cancellation checks")
     }
 }
