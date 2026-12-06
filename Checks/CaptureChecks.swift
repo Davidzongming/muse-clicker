@@ -27,6 +27,18 @@ struct CaptureChecks {
         precondition(recovered.width == 1 && recovered.height == 1, "Valid image returned exactly once")
 
         do {
+            _ = try await ScreenshotCapture.awaitImage(timeout: 0.02) { _ in }
+            preconditionFailure("Missing capture callback must expire")
+        } catch let failure as ScanFrameFailure { precondition(failure.message.contains("截止")) }
+        do {
+            _ = try await ScreenshotCapture.awaitImage(timeout: 0.02) { complete in
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.08) { complete(image, nil); complete(nil, simulated) }
+            }
+            preconditionFailure("A callback after expiry cannot return an image")
+        } catch let failure as ScanFrameFailure { precondition(failure.message.contains("截止")) }
+        try await Task.sleep(nanoseconds: 120_000_000)
+
+        do {
             _ = try await ScreenshotCapture.image(in: .null)
             preconditionFailure("Invalid geometry must not call the screen capture API")
         } catch let error as ScanFrameFailure {
@@ -104,7 +116,7 @@ struct CaptureChecks {
         let cancelled = inspect(firstComplete: false, retryComplete: true, allowRetry: false)
         precondition(!cancelled && attempts == [.firstPass], "A cancelled scan does not retry")
 
-        print("PASS: 12 capture callback, geometry, no-input recovery, and latch checks")
+        print("PASS: 14 capture callback, geometry, no-input recovery, and latch checks")
         print("PASS: 5 AX inspection budget and retry checks")
         checkDiscoveryRetry()
     }

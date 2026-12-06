@@ -134,12 +134,13 @@ struct WorkflowChecks {
         timeoutGate.clicked(timeoutWindow, method: .accessibility, now: 127)
         let timeoutFailure = FakeOperations(); timeoutFailure.failValidation = 1
         let timeoutReport = await ApprovalWorkflow.run(plan: taskPlan, rules: rules, dryRun: false, operations: timeoutFailure.operations)
-        check(timeoutReport.abort != nil && timeoutFailure.validations == 1 && timeoutFailure.events.isEmpty,
+        check(timeoutReport.skippedFrame?.primaryWasSent == false && timeoutFailure.validations == 1 && timeoutFailure.events.isEmpty,
               "Failed original pre-click validation after timeout sends no input")
-        timeoutGate.skipCard(timeoutWindow, method: .accessibility)
-        check(!timeoutGate.observe(taskPlan.stableKey, promptID: timeoutWindow, now: 1_000_000_000) &&
-              !timeoutGate.observe(taskPlan.stableKey, promptID: timeoutWindow, now: 1_000_000_001),
-              "Failed revalidation remains skipped even long after timeout")
+        _ = timeoutGate.preflightFailed(timeoutWindow, method: .accessibility, now: 127)
+        check(!timeoutGate.observe(taskPlan.stableKey, promptID: timeoutWindow, now: 128) &&
+              !timeoutGate.observe(taskPlan.stableKey, promptID: timeoutWindow, now: 129) &&
+              timeoutGate.observe(taskPlan.stableKey, promptID: timeoutWindow, now: 130),
+              "Known unsent validation backs off then requires two fresh observations")
 
         var successfulTimeoutGate = DetectionGate()
         successfulTimeoutGate.clicked(timeoutWindow, method: .accessibility, now: 200)
@@ -182,7 +183,7 @@ struct WorkflowChecks {
         for failure in 1...4 {
             let fake = FakeOperations(); fake.observations = [.visible(menu)]; fake.failValidation = failure
             let report = await ApprovalWorkflow.run(plan: dropPlan, rules: rules, dryRun: false, operations: fake.operations)
-            check(report.abort != nil && !fake.events.contains(where: { $0.hasPrefix("choose:") }), "Movement/lost prompt/pause blocks menu step \(failure)")
+            check((report.abort != nil || report.skippedFrame != nil) && !fake.events.contains(where: { $0.hasPrefix("choose:") }), "Movement/lost prompt/pause blocks menu step \(failure)")
         }
         for failure in 4...7 {
             let fake = FakeOperations(); fake.observations = noAlways.observations; fake.failValidation = failure

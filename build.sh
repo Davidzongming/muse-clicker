@@ -20,7 +20,7 @@ for ARCH in arm64 x86_64; do
     xcrun swiftc -swift-version 5 -O -parse-as-library \
         -sdk "$SDK_PATH" -target "$ARCH-apple-macos15.2" \
         -module-cache-path "$MODULE_CACHE" \
-        Sources/Rules.swift Sources/Detector.swift Sources/SettingsChange.swift Sources/RunState.swift Sources/RuntimeLog.swift Sources/App.swift \
+        Sources/Rules.swift Sources/ScanHealth.swift Sources/Detector.swift Sources/SettingsChange.swift Sources/RunState.swift Sources/RuntimeLog.swift Sources/App.swift \
         -o "$BUILD_DIR/MuseClicker-$ARCH"
 done
 xcrun lipo -create "$BUILD_DIR/MuseClicker-arm64" "$BUILD_DIR/MuseClicker-x86_64" \

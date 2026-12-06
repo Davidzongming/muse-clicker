@@ -114,6 +114,8 @@ enum AXReader {
         return (error, result)
     }
     static func value(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+        AXUIElementSetMessagingTimeout(element, 0.25)
+        defer { AXUIElementSetMessagingTimeout(element, 0) }
         let (error, result) = attribute(element, name)
         return error == .success ? result : nil
     }
@@ -148,7 +150,12 @@ enum AXReader {
     static func inspectFrame(_ window: AXUIElement, mayRetry: () -> Bool) -> CGRect? {
         AXDiscoveryRetry.frame(mayRetry: mayRetry, read: { frame(window) }) {
             // AXWindows returns elements with the default messaging timeout.
-            withDiscoveryTimeout(window, restoreTo: 0) { frame(window) }
+            withDiscoveryTimeout(window, restoreTo: 0) {
+                frame(window, read: { element, name in
+                    let (error, result) = attribute(element, name)
+                    return error == .success ? result : nil
+                })
+            }
         }
     }
 
@@ -160,6 +167,8 @@ enum AXReader {
     }
 
     static func supports(_ element: AXUIElement, action: String = kAXPressAction) -> Bool {
+        AXUIElementSetMessagingTimeout(element, 0.25)
+        defer { AXUIElementSetMessagingTimeout(element, 0) }
         let (error, result) = actionNames(element)
         return error == .success && (result as? [String] ?? []).contains(action)
     }
@@ -273,23 +282,17 @@ enum ScreenshotCapture {
         }
     }
 
-    static func awaitImage(_ capture: (@escaping Completion) -> Void) async throws -> CGImage {
+    static func awaitImage(timeout: TimeInterval = 3, _ capture: (@escaping Completion) -> Void) async throws -> CGImage {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<CGImage, Error>) in
-            let pending = OSAllocatedUnfairLock(initialState: Optional(continuation))
+            let pending = DeadlineCompletion<CGImage>(continuation)
+            pending.arm(after: timeout, error: ScanFrameFailure("截图回调超过 \(timeout) 秒截止，本轮停止后续操作"), timeout: {})
             capture { @Sendable image, error in
-                // Take the continuation once. Late or repeated callbacks cannot resume it again.
-                let callback = pending.withLock { saved in
-                    let current = saved
-                    saved = nil
-                    return current
-                }
-                guard let callback else { return }
                 if let error {
-                    callback.resume(throwing: ScanFrameFailure("截图捕获失败，已跳过本轮：\(error.localizedDescription)"))
+                    pending.resolve(.failure(ScanFrameFailure("截图捕获失败，已跳过本轮：\(error.localizedDescription)")))
                 } else if let image {
-                    callback.resume(returning: image)
+                    pending.resolve(.success(image))
                 } else {
-                    callback.resume(throwing: ScanFrameFailure("截图回调未返回图像，已跳过本轮"))
+                    pending.resolve(.failure(ScanFrameFailure("截图回调未返回图像，已跳过本轮")))
                 }
             }
         }
@@ -368,7 +371,7 @@ actor Detector {
     }
     private func axSnapshot(_ candidate: Candidate, rules: ApprovalRules, permit: RunPermit) throws -> AXReader.Snapshot {
         try check(candidate, permit: permit)
-        guard let window = candidate.window else { throw ApprovalFailure("无法重新读取目标窗口") }
+        guard let window = candidate.window else { throw PreInputFailure("无法重新读取目标窗口") }
         let snapshot = AXSnapshotBudget.inspect(mayRetry: permit.isActive, isComplete: { $0.complete }) { budget in
             AXReader.snapshot(window, rules: rules, permit: permit, inspectionBudget: budget)
         }
@@ -398,15 +401,15 @@ actor Detector {
             controls = OCRMatcher.controls(regions, in: candidate.frame, rules: rules)
             texts = regions.filter { $0.confidence >= 0.4 }.map(\.text)
         }
-        guard rules.hasContext(texts), rules.hasDeny(controls.map(\.label)),
+        guard RuntimeApprovalPolicy.permits(texts), rules.hasContext(texts), rules.hasDeny(controls.map(\.label)),
               controls.contains(where: { ApprovalRules.normalize($0.label) == ApprovalRules.normalize(candidate.plan.anchor.label) &&
                   PromptPlanner.close($0.rect, candidate.plan.anchor.rect) }) else {
-            throw ApprovalFailure("电脑控制提示、拒绝按钮或原允许按钮消失，已跳过")
+            throw PreInputFailure("电脑控制提示、拒绝按钮或原允许按钮消失，已跳过")
         }
         try check(candidate, permit: permit, allowMenuOverlay: allowMenuOverlay)
     }
 
-    func inspect(pid: pid_t, target: TargetIdentity, rules: ApprovalRules, mode: RecognitionMode, permit: RunPermit) async -> InspectionResult {
+    func inspect(pid: pid_t, target: TargetIdentity, rules: ApprovalRules, mode: RecognitionMode, permit: RunPermit, windowOffset: Int = 0) async -> InspectionResult {
         var emptyWindows: [PromptWindowIdentity] = []
         func finish(_ outcome: Inspection) -> InspectionResult {
             InspectionResult(outcome: outcome, emptyWindows: emptyWindows)
@@ -435,16 +438,22 @@ actor Detector {
         }
         if mode != .ocrOnly {
             var inspectedWindows = Set<CFHashCode>()
-            for window in windows {
+            for window in ExposedWindowOrder.rotated(windows, offset: windowOffset) {
+                // Return partial positive results before the whole-round deadline. Unvisited
+                // windows supply no absence evidence and get first place in later rounds.
+                if permit.deadline != nil && permit.remaining < (candidates.values.isEmpty ? 5 : 16) {
+                    incomplete = true; break
+                }
                 guard permit.isActive() else { return finish(.blocked("已暂停")) }
                 guard inspectedWindows.insert(CFHash(window)).inserted else { continue }
                 guard (AXReader.value(window, kAXMinimizedAttribute) as? Bool) != true else { continue }
                 guard let frame = AXReader.inspectFrame(window, mayRetry: permit.isActive) else { incomplete = true; continue }
+                guard permit.deadline == nil || permit.remaining >= 4.1 else { incomplete = true; break }
                 let snapshot = AXSnapshotBudget.inspect(mayRetry: permit.isActive, isComplete: { $0.complete }) { budget in
                     AXReader.snapshot(window, rules: rules, permit: permit, inspectionBudget: budget)
                 }
                 guard snapshot.complete else { incomplete = true; continue }
-                switch PromptPlanner.selectAX(controls: snapshot.controls, texts: snapshot.texts, frame: frame, rules: rules) {
+                switch RuntimeApprovalPolicy.selectAX(controls: snapshot.controls, texts: snapshot.texts, frame: frame, rules: rules) {
                 case .found(let plan):
                     // The optional CG association is for display and cross-method de-duplication only.
                     let matches = targetWindows.filter { Self.sameFrame($0.frame, frame) }
@@ -493,7 +502,7 @@ actor Detector {
                 guard permit.isActive() else { return finish(.blocked("已暂停")) }
                 guard target.matches(pid) else { return finish(.pauseRun("目标应用身份改变")) }
                 guard let state = currentState(), state.allows(.ocr) else { skippedCovered = true; continue }
-                switch OCRMatcher.plan(regions, rules: rules, frame: record.frame) {
+                switch RuntimeApprovalPolicy.selectOCR(regions, rules: rules, frame: record.frame) {
                 case .found(let plan):
                     guard WindowRecord.isTopmost(record.id, pid: pid, at: plan.primary.center) else { continue }
                     let controls = regions.enumerated().map { index, region in
@@ -525,7 +534,7 @@ actor Detector {
 
     func perform(_ candidate: Candidate, rules: ApprovalRules, permit: RunPermit) async -> ApprovalReport {
         if candidate.method == .ocr, Date().timeIntervalSince(candidate.capturedAt) >= 3 {
-            return ApprovalReport(abort: .skipCard("截图识别结果过期"))
+            return ApprovalReport(skippedFrame: .init(message: "截图识别结果过期，未发送动作", primaryWasSent: false))
         }
         let operations = ApprovalOperations(
             validate: { try await self.validatePrompt(candidate, rules: rules, permit: permit) },
@@ -543,22 +552,22 @@ actor Detector {
         var references: [String: AXUIElement] = [:]
         if candidate.method == .accessibility {
             let snapshot = try axSnapshot(candidate, rules: rules, permit: permit)
-            guard let plan = PromptPlanner.selectAX(controls: snapshot.controls, texts: snapshot.texts, frame: candidate.frame, rules: rules).plan else {
-                throw ApprovalFailure("点击前允许选项发生变化")
+            guard let plan = RuntimeApprovalPolicy.selectAX(controls: snapshot.controls, texts: snapshot.texts, frame: candidate.frame, rules: rules).plan else {
+                throw PreInputFailure("点击前允许选项发生变化")
             }
             current = plan; references = snapshot.references
         } else {
             let regions = try await capture(candidate, rect: candidate.frame, permit: permit)
-            guard let plan = OCRMatcher.plan(regions, rules: rules, frame: candidate.frame).plan else { throw ApprovalFailure("点击前文字识别发生变化") }
+            guard let plan = RuntimeApprovalPolicy.selectOCR(regions, rules: rules, frame: candidate.frame).plan else { throw PreInputFailure("点击前文字识别发生变化") }
             current = plan
         }
         guard current.choice == candidate.plan.choice, PromptPlanner.close(current.primary.rect, candidate.plan.primary.rect),
               ApprovalRules.normalize(current.primary.label) == ApprovalRules.normalize(candidate.plan.primary.label) else {
-            throw ApprovalFailure("点击优先级或按钮位置改变，已跳过")
+            throw PreInputFailure("点击优先级或按钮位置改变，已跳过")
         }
         if candidate.method == .accessibility, current.choice == .dropdown {
             guard case .closed = try axMenu(candidate, rules: rules, permit: permit).observation else {
-                throw ApprovalFailure("展开前已存在菜单或菜单状态不明，已跳过")
+                throw PreInputFailure("展开前已存在菜单或菜单状态不明，已跳过")
             }
         }
         try inject(current.primary, reference: references[current.primary.id], candidate: candidate, permit: permit, menu: false)
@@ -672,6 +681,9 @@ actor Detector {
                   let element = result.menu else { throw ApprovalFailure("菜单已改变，不发送关闭操作") }
             if AXReader.supports(element, action: kAXCancelAction) {
                 try check(candidate, permit: permit)
+                AXUIElementSetMessagingTimeout(element, 0.5)
+                defer { AXUIElementSetMessagingTimeout(element, 0) }
+                guard permit.authorizeInput() else { throw PreInputFailure("扫描已取消，未发送 AXCancel") }
                 let error = AXUIElementPerformAction(element, kAXCancelAction as CFString)
                 guard error == .success else { throw ApprovalFailure("AXCancel 未成功（\(error.rawValue)），不执行回退") }
                 return
@@ -717,15 +729,29 @@ actor Detector {
         guard permit.isActive(), NSWorkspace.shared.frontmostApplication?.processIdentifier == candidate.pid else {
             throw ApprovalFailure("已暂停或目标应用离开前台，未发送 Escape")
         }
+        guard permit.authorizeInput() else { throw PreInputFailure("扫描已取消，未发送 Escape") }
         down.postToPid(candidate.pid)
         up.postToPid(candidate.pid)
     }
 
+    private func windowIdentity(_ element: AXUIElement, expectedCG: CGWindowID? = nil) -> String {
+        var pid: pid_t = 0
+        let pidOK = AXUIElementGetPid(element, &pid) == .success
+        let frame = AXReader.frame(element)
+        let matches = WindowRecord.visible().filter { record in
+            pidOK && record.pid == pid && frame.map { Self.sameFrame($0, record.frame) } == true
+        }
+        return WindowIdentityDiagnostic(role: AXReader.string(element, kAXRoleAttribute),
+            subrole: AXReader.string(element, kAXSubroleAttribute), axHash: UInt64(CFHash(element)),
+            pid: pidOK ? pid : nil, expectedCG: expectedCG,
+            matchedCG: matches.count == 1 ? matches.first?.id : nil, frame: frame).description
+    }
+
     private func inject(_ control: ApprovalControl, reference: AXUIElement?, candidate: Candidate, permit: RunPermit, menu: Bool) throws {
         try check(candidate, permit: permit, allowMenuOverlay: menu)
-        guard control.actionable else { throw ApprovalFailure("按钮不可点击，已跳过") }
+        guard control.actionable else { throw PreInputFailure("按钮不可点击，已跳过") }
         if candidate.method == .accessibility {
-            guard let reference else { throw ApprovalFailure("缺少目标 AX 控件，已跳过") }
+            guard let reference else { throw PreInputFailure("缺少目标 AX 控件，已跳过") }
             var pid: pid_t = 0
             let labels = [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, kAXHelpAttribute, kAXIdentifierAttribute]
                 .compactMap { AXReader.string(reference, $0) }
@@ -734,12 +760,15 @@ actor Detector {
                   unlabeledMenu || labels.contains(where: { ApprovalRules.normalize($0) == ApprovalRules.normalize(control.label) }),
                   (AXReader.value(reference, kAXEnabledAttribute) as? Bool) != false,
                   let frame = AXReader.frame(reference), PromptPlanner.close(frame, control.rect),
-                  AXReader.supports(reference) else { throw ApprovalFailure("AX 控件状态改变，已跳过") }
+                  AXReader.supports(reference) else { throw PreInputFailure("AX 控件状态改变，已跳过") }
             if !menu, let owner = AXReader.element(reference, kAXWindowAttribute),
                let expected = candidate.window, !CFEqual(owner, expected) {
-                throw ApprovalFailure("AX 控件不再属于目标窗口，已跳过")
+                throw PreInputFailure("AX 控件不再属于目标窗口，未发送动作；实际[\(windowIdentity(owner))]；预期[\(windowIdentity(expected, expectedCG: candidate.promptID.cgWindowID))]")
             }
             try check(candidate, permit: permit)
+            AXUIElementSetMessagingTimeout(reference, 0.5)
+            defer { AXUIElementSetMessagingTimeout(reference, 0) }
+            guard permit.authorizeInput() else { throw PreInputFailure("扫描已取消，未发送 AXPress") }
             let error = AXUIElementPerformAction(reference, kAXPressAction as CFString)
             guard error == .success else { throw ApprovalFailure("AXPress 未成功（\(error.rawValue)），结果未获确认") }
         } else {
@@ -747,7 +776,8 @@ actor Detector {
                   WindowRecord.isTopmost(menu ? nil : cgID, pid: candidate.pid, at: control.center),
                   let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: control.center, mouseButton: .left),
                   let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: control.center, mouseButton: .left),
-                  permit.isActive() else { throw ApprovalFailure("无法安全发送鼠标点击") }
+                  permit.isActive() else { throw PreInputFailure("无法安全发送鼠标点击") }
+            guard permit.authorizeInput() else { throw PreInputFailure("扫描已取消，未发送鼠标事件") }
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
         }

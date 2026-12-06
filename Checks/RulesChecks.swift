@@ -141,11 +141,11 @@ struct RulesChecks {
             check(observe("after incomplete", at: 402, in: window), "Two uninterrupted observations are still required")
 
             timed.clicked(window, method: method, now: 500)
-            timed.skipCard(window, method: method)
+            timed.skipCard(window, method: method, now: 500)
             check(timed.isSkipping(alias), "Skip marker follows the window identity")
             let beforeSkip = releases
-            check(!observe("skipped", at: 1_000_000_000, in: alias), "Skipped hold never times out")
-            check(!observe("skipped", at: 1_000_000_001, in: alias), "Stable skipped prompt still cannot click")
+            check(!observe("skipped", at: 700, in: alias), "Skipped hold cannot use the normal 25-second timeout")
+            check(!observe("skipped", at: 701, in: alias), "Stable skipped prompt still cannot click")
             check(timed.isSkipping(window) && releases == beforeSkip, "Skipped hold is preserved without timeout notification")
             timed.observeEmptyWindows([window])
             check(timed.isSkipping(window), "One empty frame cannot release skipped hold")

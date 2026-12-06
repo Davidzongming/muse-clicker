@@ -278,6 +278,12 @@ struct ApprovalFailure: Error, LocalizedError {
     var errorDescription: String? { message }
 }
 
+struct PreInputFailure: Error, LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
 struct ScanFrameFailure: Error, LocalizedError {
     let message: String
     init(_ message: String) { self.message = message }
@@ -319,8 +325,10 @@ enum ApprovalWorkflow {
         // Dry-run never opens a menu, sends Escape, or invokes an action callback.
         guard !dryRun else { report.logs.append("仅识别：未点击，未展开菜单"); return report }
         var primaryWasSent = false
+        var validating = true
         do {
             try await operations.validate()
+            validating = false
             try await operations.primary()
             primaryWasSent = true
             if plan.choice != .dropdown { report.choice = plan.choice; return report }
@@ -365,10 +373,15 @@ enum ApprovalWorkflow {
             try await operations.validate()
             try await operations.fallback()
             report.choice = .task
+        } catch let failure as PreInputFailure {
+            report.skippedFrame = ApprovalReport.SkippedFrame(message: failure.message, primaryWasSent: primaryWasSent)
         } catch let failure as ScanFrameFailure {
             report.skippedFrame = ApprovalReport.SkippedFrame(message: failure.message, primaryWasSent: primaryWasSent)
         } catch let failure as ApprovalFailure {
-            report.abort = failure.global ? .pauseRun(failure.message) : .skipCard(failure.message)
+            if failure.global { report.abort = .pauseRun(failure.message) }
+            else if validating && !primaryWasSent {
+                report.skippedFrame = ApprovalReport.SkippedFrame(message: failure.message, primaryWasSent: false)
+            } else { report.abort = .skipCard(failure.message) }
         } catch { report.abort = .skipCard(error.localizedDescription) }
         return report
     }
@@ -380,6 +393,7 @@ struct DetectionGate {
         let clickedAt: TimeInterval?
         var wasSkipped = false
         var emptyCount = 0
+        var recheckAt: TimeInterval?
     }
 
     private struct ReclickHistory {
@@ -390,9 +404,17 @@ struct DetectionGate {
         var loggedLimit = false
         var chargedAttempt = false
         var emptyCount = 0
+        var preflightFailures = 0
+        var retryAt: TimeInterval?
+        var retryCooling = false
+        var capProbeAt: TimeInterval?
     }
 
+    static let cooldown: TimeInterval = 600
+    static let preflightDelays: [TimeInterval] = [2, 5, 15]
     private static let reclickLimit = 5
+    private var selectedWindow: PromptWindowIdentity?
+    private var selectedPasses = 0
     private var reclicks: [PromptWindowIdentity: ReclickHistory] = [:]
     private var previous: String?
     private var previousContent: String?
@@ -403,9 +425,31 @@ struct DetectionGate {
     // Called only for a complete, compliant prompt returned by inspection.
     mutating func observe(_ key: String, promptID: PromptWindowIdentity, contentKey: String? = nil,
                           now: TimeInterval = ProcessInfo.processInfo.systemUptime,
-                          onReclickLimit: () -> Void = {}, onTimeoutRelease: () -> Void = {}) -> Bool {
+                          onReclickLimit: () -> Void = {}, onCooldownProbe: () -> Void = {},
+                          onTimeoutRelease: () -> Void = {}) -> Bool {
         absentCount = 0
         axAbsentCount = 0
+        // Cooling restores inspection eligibility, never a fresh six-click budget.
+        if let historyKey = reclickKey(for: promptID), var history = reclicks[historyKey] {
+            if let retryAt = history.retryAt {
+                guard now >= retryAt else { interrupted(); return false }
+                history.retryAt = nil
+                if history.retryCooling {
+                    history.retryCooling = false
+                    history.preflightFailures = 0
+                    onCooldownProbe()
+                    interrupted()
+                }
+                reclicks[historyKey] = history
+            }
+        }
+        let coolingHolds = latched.filter { $0.key.mayReferToSameWindow(as: promptID) && $0.value.wasSkipped }
+        if !coolingHolds.isEmpty {
+            guard coolingHolds.values.allSatisfy({ now >= ($0.recheckAt ?? .infinity) }) else { return false }
+            for key in coolingHolds.keys { latched.removeValue(forKey: key) }
+            interrupted()
+            onCooldownProbe()
+        }
         let expired = latched.filter { window, hold in
             guard window.mayReferToSameWindow(as: promptID), !hold.wasSkipped,
                   let clickedAt = hold.clickedAt else { return false }
@@ -421,7 +465,12 @@ struct DetectionGate {
             let limited = !isSkipping(promptID) && history.attempts >= 1 + Self.reclickLimit
             if limited && !history.loggedLimit {
                 history.loggedLimit = true
+                history.capProbeAt = now + Self.cooldown
                 onReclickLimit()
+            }
+            if limited, history.loggedLimit, let due = history.capProbeAt, now >= due {
+                history.capProbeAt = now + Self.cooldown
+                onCooldownProbe()
             }
             reclicks[historyKey] = history
             if limited {
@@ -467,19 +516,84 @@ struct DetectionGate {
         latched[key] = WindowHold(method: method, clickedAt: now)
     }
 
-    mutating func skipCard(_ key: PromptWindowIdentity, method: DetectionMethod) {
+    mutating func skipCard(_ key: PromptWindowIdentity, method: DetectionMethod,
+                           now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         // The attempt is over. Keep a separate skip marker until the card is confirmed gone.
         // An AX timeout may have performed an action even if its result was an error.
-        latched[key] = WindowHold(method: method, clickedAt: nil, wasSkipped: true)
+        latched[key] = WindowHold(method: method, clickedAt: nil, wasSkipped: true, recheckAt: now + Self.cooldown)
         interrupted()
     }
 
     // Prefer a window that has not already been handled. If all have holds,
     // observe the first non-skipped candidate so its normal timeout can run.
-    func nextCandidate<T>(_ candidates: [T], window: (T) -> PromptWindowIdentity) -> T? {
-        candidates.first { candidate in
+    private func mayInspect(_ prompt: PromptWindowIdentity, now: TimeInterval) -> Bool {
+        if latched.contains(where: { $0.key.mayReferToSameWindow(as: prompt) && $0.value.wasSkipped &&
+            now < ($0.value.recheckAt ?? .infinity) }) { return false }
+        if let key = reclickKey(for: prompt), let history = reclicks[key] {
+            if let retryAt = history.retryAt, now < retryAt { return false }
+            if history.attempts >= 1 + Self.reclickLimit, history.loggedLimit,
+               now < (history.capProbeAt ?? .infinity) { return false }
+        }
+        return true
+    }
+
+    mutating func nextCandidate<T>(_ candidates: [T], window: (T) -> PromptWindowIdentity,
+                                  now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> T? {
+        let eligible = candidates.filter { mayInspect(window($0), now: now) }
+        let fresh = eligible.filter { candidate in
             !latched.keys.contains { $0.mayReferToSameWindow(as: window(candidate)) }
-        } ?? candidates.first { !isSkipping(window($0)) }
+        }
+        // Prefer fresh windows initially, but keep due holds in the rotation. Otherwise
+        // one perpetually unstable fresh window could starve a cooled card forever.
+        let held = eligible.filter { candidate in
+            latched.keys.contains { $0.mayReferToSameWindow(as: window(candidate)) }
+        }
+        let pool = fresh + held
+        guard !pool.isEmpty else { return nil }
+        // Give every exposed window two samples before rotating, so an unstable/capped first
+        // window cannot starve a sidebar-chat window. Never navigate or activate chats here.
+        if let selectedWindow, selectedPasses < 2,
+           let same = pool.first(where: { window($0).mayReferToSameWindow(as: selectedWindow) }) {
+            selectedPasses += 1
+            return same
+        }
+        let last = selectedWindow.flatMap { selected in pool.firstIndex { window($0).mayReferToSameWindow(as: selected) } }
+        let candidate = pool[last.map { ($0 + 1) % pool.count } ?? 0]
+        selectedWindow = window(candidate)
+        selectedPasses = 1
+        return candidate
+    }
+
+    mutating func preflightFailed(_ prompt: PromptWindowIdentity, method: DetectionMethod,
+                                 now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> String {
+        skipFrame(prompt, primaryWasSent: false)
+        let key = reclickKey(for: prompt) ?? prompt
+        var history = reclicks[key] ?? ReclickHistory(method: method)
+        history.preflightFailures += 1
+        let retry = history.preflightFailures
+        let delay = retry <= Self.preflightDelays.count ? Self.preflightDelays[retry - 1] : Self.cooldown
+        history.retryAt = now + delay
+        history.retryCooling = retry > Self.preflightDelays.count
+        reclicks[key] = history
+        return history.retryCooling
+            ? "点前重验已耗尽，冷却 600 秒后重新核验；点击预算未清零"
+            : "点前动作未发送，退避 \(Int(delay)) 秒后重验（\(retry)/3）"
+    }
+
+    mutating func succeeded(_ prompt: PromptWindowIdentity) {
+        if let key = reclickKey(for: prompt) {
+            reclicks[key]?.preflightFailures = 0
+            reclicks[key]?.retryAt = nil
+            reclicks[key]?.retryCooling = false
+            reclicks[key]?.chargedAttempt = false
+        }
+    }
+
+    var waitingSummary: String {
+        let skipped = latched.values.filter(\.wasSkipped).count
+        let limited = reclicks.values.filter { $0.attempts >= 1 + Self.reclickLimit }.count
+        let retrying = reclicks.values.filter { $0.retryAt != nil }.count
+        return "隔离 \(skipped)，达限 \(limited)，退避/冷却 \(retrying)；继续扫描，等待冷却核验或确认提示消失"
     }
 
     func isSkipping(_ prompt: PromptWindowIdentity) -> Bool {
@@ -548,6 +662,25 @@ struct DetectionGate {
 final class RunPermit: @unchecked Sendable {
     private let lock = NSLock()
     private var active = true
+    private var dispatched = false
+    private let parent: RunPermit?
+    let deadline: TimeInterval?
+    init(parent: RunPermit? = nil, deadline: TimeInterval? = nil) {
+        self.parent = parent
+        self.deadline = deadline
+    }
     func cancel() { lock.lock(); active = false; lock.unlock() }
-    func isActive() -> Bool { lock.lock(); defer { lock.unlock() }; return active }
+    func isActive() -> Bool {
+        lock.lock(); let enabled = active; lock.unlock()
+        return enabled && (deadline.map { ProcessInfo.processInfo.systemUptime < $0 } ?? true) && (parent?.isActive() ?? true)
+    }
+    var inputMayHaveBeenSent: Bool { lock.lock(); defer { lock.unlock() }; return dispatched }
+    func authorizeInput() -> Bool {
+        guard isActive() else { return false }
+        lock.lock(); defer { lock.unlock() }
+        guard active, deadline.map({ ProcessInfo.processInfo.systemUptime < $0 }) ?? true else { return false }
+        dispatched = true
+        return true
+    }
+    var remaining: TimeInterval { deadline.map { max(0.001, $0 - ProcessInfo.processInfo.systemUptime) } ?? ScanHealth.roundTimeout }
 }

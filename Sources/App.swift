@@ -32,12 +32,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private var logLines: [String] = []
     private let logFile = RuntimeLog()
     private var reportedLogWriteError = false
-    private let detector = Detector()
     private var timer: Timer?
     private var running = false
     private var lifecycle = RunLifecycle()
     private let stateStore = ClickerStateStore()
-    private var busy = false
+    private var scanHealth = ScanHealth()
+    private var scanStatus = ScanStatusLog()
+    private var activeAttempt: (ticket: ScanHealth.Ticket, prompt: PromptWindowIdentity, method: DetectionMethod, permit: RunPermit)?
     private var permit: RunPermit?
     private var gate = DetectionGate()
     private var observedKey: String?
@@ -441,11 +442,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     private func startScanning(_ mode: ArmingMode, event: String) {
         flushSettingsChangeLog()
+        cancelRound(reason: "运行重新布防")
         permit?.cancel()
         permit = RunPermit()
-        // Sleep suspends an existing run; its click locks remain while observations start afresh.
+        // Pause, real settings changes and sleep retain card holds/budgets; only fresh observations restart.
         gate.interrupted()
         observedKey = nil
+        scanStatus.reset()
         running = true
         startButton.isEnabled = false
         stopButton.isEnabled = true
@@ -461,16 +464,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let wasArmed = lifecycle.requestedMode != .paused
         lifecycle.requestedMode = .paused
         endScanning(reason: reason)
-        gate = DetectionGate()
         if persistState(), logReason && (wasArmed || logWhenPaused) { appendLog(reason) }
     }
 
     private func endScanning(reason: String) {
+        cancelRound(reason: reason)
         permit?.cancel()
         permit = nil
         running = false
         gate.interrupted()
         observedKey = nil
+        scanStatus.reset()
         startButton.isEnabled = !lifecycle.suspended
         stopButton.isEnabled = lifecycle.requestedMode != .paused
         statusItem?.button?.image = NSImage(systemSymbolName: "hand.tap", accessibilityDescription: "已暂停")
@@ -494,102 +498,158 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
     }
 
+    private func cancelRound(reason: String) {
+        if let attempt = activeAttempt {
+            attempt.permit.cancel()
+            recoverAttempt(attempt, reason: reason)
+            activeAttempt = nil
+        }
+        if let round = scanHealth.active {
+            appendLog("扫描轮次结束：\(round.ticket.generation)/\(round.ticket.sequence)，取消：\(reason)")
+        }
+        scanHealth.invalidate()
+    }
+
+    private func recoverAttempt(_ attempt: (ticket: ScanHealth.Ticket, prompt: PromptWindowIdentity, method: DetectionMethod, permit: RunPermit), reason: String) {
+        if attempt.permit.inputMayHaveBeenSent {
+            gate.skipCard(attempt.prompt, method: attempt.method)
+            appendLog("动作已发送或结果不确定，冷却 600 秒后核验：\(reason)")
+        } else {
+            let recovery = gate.preflightFailed(attempt.prompt, method: attempt.method)
+            appendLog("\(reason)；\(recovery)")
+        }
+    }
+
+    private func scanMessage(_ key: String, _ message: String) {
+        if let line = scanStatus.change(key, message: message) { appendLog(line) }
+    }
+
     private func tick() {
-        guard running, !busy, let permit, permit.isActive(), let targetBundleID, let targetURL else { return }
+        guard running, let permit, permit.isActive(), let targetBundleID, let targetURL else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let healthLine = scanHealth.heartbeat(now: now)
+        if let healthLine { appendLog(healthLine) }
+        guard !scanHealth.busy else { return }
         guard targetStillMatches(id: targetBundleID, url: targetURL) else {
-            stop(reason: "已暂停：目标应用的 bundle ID 或路径已变化")
-            return
+            stop(reason: "已暂停：目标应用的 bundle ID 或路径已变化"); return
         }
         guard AXIsProcessTrusted() else { stop(reason: "已暂停：辅助功能权限已失效"); return }
         let mode = RecognitionMode(rawValue: methodPopup.indexOfSelectedItem) ?? .automatic
         if mode == .ocrOnly, !CGPreflightScreenCaptureAccess() {
-            stop(reason: "已暂停：屏幕录制权限已失效")
-            return
+            stop(reason: "已暂停：屏幕录制权限已失效"); return
         }
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: targetBundleID).first(where: {
             $0.bundleURL?.standardizedFileURL.resolvingSymlinksInPath() == targetURL && !$0.isTerminated
         }) else {
             gate.interrupted()
-            setState("等待 \(targetName) 启动（请打开所选路径的应用）")
-            return
+            scanMessage("waiting-app", "目标应用未运行，继续等待所选路径")
+            setState("等待 \(targetName) 启动（请打开所选路径的应用）"); return
         }
-        busy = true
+        guard let ticket = scanHealth.begin(now: now) else { return }
+        let roundPermit = RunPermit(parent: permit, deadline: now + ScanHealth.roundTimeout)
+        // A stalled AX/Vision operation must not hold a shared detector actor hostage.
+        let detector = Detector()
         let currentRules = rules
         let detectOnly = dryRun.state == .on
+        if healthLine != nil { appendLog("扫描轮次开始：\(ticket.generation)/\(ticket.sequence)，截止 30 秒") }
         Task { @MainActor in
-            defer { busy = false }
-            let target = TargetIdentity(bundleID: targetBundleID, url: targetURL)
-            let result = await detector.inspect(pid: app.processIdentifier, target: target, rules: currentRules, mode: mode, permit: permit)
-            guard running, permit.isActive() else { return }
-            gate.observeEmptyWindows(result.emptyWindows)
-            switch result.outcome {
-            case .pauseRun(let reason):
-                stop(reason: "已暂停：\(reason)")
-            case .blocked(let message):
-                gate.interrupted()
-                if observedKey != "blocked:\(message)" {
-                    appendLog(message)
-                    observedKey = "blocked:\(message)"
+            defer {
+                roundPermit.cancel()
+                if scanHealth.finish(ticket, now: ProcessInfo.processInfo.systemUptime), healthLine != nil {
+                    appendLog("扫描轮次结束：\(ticket.generation)/\(ticket.sequence)")
                 }
-                setState(message)
-            case .absent(let message, let axConfirmed):
-                gate.absent(axConfirmed: axConfirmed)
-                observedKey = nil
-                setState(message)
-            case .found(let candidates):
-                guard let candidate = gate.nextCandidate(candidates, window: { $0.promptID }) else {
+            }
+            do {
+                let target = TargetIdentity(bundleID: targetBundleID, url: targetURL)
+                let result = try await AsyncDeadline.run(seconds: roundPermit.remaining, onTimeout: { roundPermit.cancel() }) {
+                    await detector.inspect(pid: app.processIdentifier, target: target, rules: currentRules, mode: mode, permit: roundPermit, windowOffset: Int((ticket.sequence - 1) / 2))
+                }
+                guard running, permit.isActive(), scanHealth.accepts(ticket) else { return }
+                guard roundPermit.isActive() else { throw ScanTimeout() }
+                gate.observeEmptyWindows(result.emptyWindows)
+                switch result.outcome {
+                case .pauseRun(let reason): stop(reason: "已暂停：\(reason)")
+                case .blocked(let message):
                     gate.interrupted()
-                    setState("继续扫描，等待已跳过的授权提示消失")
-                    return
-                }
-                let skipped = candidates.count - 1
-                let ready = gate.observe(candidate.key, promptID: candidate.promptID, contentKey: candidate.contentKey,
-                                         onReclickLimit: {
-                    appendLog("已达同卡重点击上限（5 次）：停止点击此窗口内相同内容的授权提示，等待卡消失或新卡出现")
-                }, onTimeoutRelease: {
-                    appendLog("门闩超时释放：当前完整合规提示已重新验证；已重置稳定观测计数，仍须两次稳定观测及原有点前复核")
-                })
-                let location = candidate.desktopState.description
-                let logKey = "\(candidate.key):\(location):\(skipped)"
-                if observedKey != logKey {
-                    appendLog("\(candidate.method.rawValue) · \(location) · \(candidate.plan.description)")
-                    if skipped > 0 { appendLog("只处理第一个通过校验的窗口，本轮跳过其余 \(skipped) 个候选窗口") }
-                    observedKey = logKey
-                }
-                if detectOnly {
-                    setState("仅识别 · \(location) · \(candidate.plan.description)")
-                } else if ready {
-                    // Latch even a failed action: an AX timeout may have already performed the click.
-                    gate.clicked(candidate.promptID, method: candidate.method)
-                    let report = await detector.perform(candidate, rules: currentRules, permit: permit)
-                    guard running, permit.isActive() else { return }
-                    if let skipped = report.skippedFrame {
-                        if skipped.primaryWasSent {
-                            gate.skipCard(candidate.promptID, method: candidate.method)
-                            appendLog("已跳过当前授权提示，继续扫描：\(skipped.message)")
-                        } else {
-                            gate.skipFrame(candidate.promptID, primaryWasSent: false)
-                            appendLog(skipped.message)
-                        }
-                        setState(skipped.message)
-                        return
+                    scanMessage("blocked:\(message)", message)
+                    setState(message)
+                case .absent(let message, let axConfirmed):
+                    gate.absent(axConfirmed: axConfirmed)
+                    scanMessage("absent:\(axConfirmed)", message)
+                    observedKey = nil
+                    setState(message)
+                case .found(let candidates):
+                    guard let candidate = gate.nextCandidate(candidates, window: { $0.promptID }) else {
+                        gate.interrupted()
+                        let message = gate.waitingSummary
+                        scanMessage("held:\(message)", "扫描仍在运行：候选全部等待；\(message)")
+                        setState(message); return
                     }
-                    for line in report.logs { appendLog(line) }
-                    if case .pauseRun(let reason) = report.abort {
-                        stop(reason: "已暂停：\(reason)")
-                    } else if case .skipCard(let reason) = report.abort {
-                        gate.skipCard(candidate.promptID, method: candidate.method)
-                        appendLog("已跳过当前授权提示，继续扫描：\(reason)")
-                        setState("已跳过当前授权提示，继续扫描")
-                    } else if let choice = report.choice {
+                    scanMessage("found", "扫描命中可核验候选；按窗口轮流取得两次稳定观测")
+                    let ready = gate.observe(candidate.key, promptID: candidate.promptID, contentKey: candidate.contentKey,
+                        onReclickLimit: {
+                            appendLog("已达同卡重点击上限（首次＋5 次）：停止发送点击；600 秒后只重新核验，不返还预算")
+                        }, onCooldownProbe: {
+                            appendLog("冷却期满：重新核验当前提示，保留已用点击预算；达限卡仍不发送点击")
+                        }, onTimeoutRelease: {
+                            appendLog("门闩超时释放：当前完整合规提示已重新验证，仍须两次稳定观测及点前复核")
+                        })
+                    let location = candidate.desktopState.description
+                    let logKey = "\(candidate.key):\(location):\(candidates.count)"
+                    if observedKey != logKey {
+                        appendLog("\(candidate.method.rawValue) · \(location) · \(candidate.plan.description)")
+                        observedKey = logKey
+                    }
+                    if detectOnly {
+                        setState("仅识别 · \(location) · \(candidate.plan.description)")
+                    } else if ready {
                         gate.clicked(candidate.promptID, method: candidate.method)
-                        clickCount += 1
-                        appendLog("已发送点击：\(choice.rawValue) · \(candidate.method.rawValue) · 本次启动累计 \(clickCount) 次")
-                        setState("已发送点击，等待提示消失；累计 \(clickCount) 次")
+                        activeAttempt = (ticket, candidate.promptID, candidate.method, roundPermit)
+                        scanHealth.phase("点前复核/发送动作", ticket: ticket)
+                        let report = try await AsyncDeadline.run(seconds: roundPermit.remaining, onTimeout: { roundPermit.cancel() }) {
+                            await detector.perform(candidate, rules: currentRules, permit: roundPermit)
+                        }
+                        guard running, permit.isActive(), scanHealth.accepts(ticket) else { return }
+                        guard roundPermit.isActive() else { throw ScanTimeout() }
+                        activeAttempt = nil
+                        if let skipped = report.skippedFrame {
+                            if skipped.primaryWasSent || roundPermit.inputMayHaveBeenSent {
+                                gate.skipCard(candidate.promptID, method: candidate.method)
+                                appendLog("动作已发送或结果不确定，冷却 600 秒后核验：\(skipped.message)")
+                            } else {
+                                let recovery = gate.preflightFailed(candidate.promptID, method: candidate.method)
+                                appendLog("\(skipped.message)；\(recovery)")
+                            }
+                            setState(skipped.message); return
+                        }
+                        for line in report.logs { appendLog(line) }
+                        if case .pauseRun(let reason) = report.abort {
+                            recoverAttempt((ticket, candidate.promptID, candidate.method, roundPermit), reason: reason)
+                            stop(reason: "已暂停：\(reason)")
+                        } else if case .skipCard(let reason) = report.abort {
+                            recoverAttempt((ticket, candidate.promptID, candidate.method, roundPermit), reason: reason)
+                            setState("继续扫描，当前提示退避/冷却")
+                        } else if let choice = report.choice {
+                            gate.clicked(candidate.promptID, method: candidate.method)
+                            gate.succeeded(candidate.promptID)
+                            clickCount += 1
+                            appendLog("已发送点击：\(choice.rawValue) · \(candidate.method.rawValue) · 本次启动累计 \(clickCount) 次")
+                            setState("已发送点击，等待提示消失；累计 \(clickCount) 次")
+                        }
+                    } else {
+                        setState("检测到授权提示；等待稳定、冷却核验或提示消失")
                     }
-                } else {
-                    setState("检测到授权提示；等待稳定或等待上次提示消失")
                 }
+            } catch {
+                guard scanHealth.accepts(ticket) else { return }
+                roundPermit.cancel()
+                if let attempt = activeAttempt, attempt.ticket == ticket {
+                    recoverAttempt(attempt, reason: error.localizedDescription)
+                    activeAttempt = nil
+                }
+                gate.interrupted()
+                appendLog("扫描轮次截止/失败：\(ticket.generation)/\(ticket.sequence)，阶段 \(scanHealth.active?.phase ?? "未知")：\(error.localizedDescription)；旧代次结果不再接收")
+                scanMessage("scan-timeout", "扫描占用已释放，下次 tick 将开启新轮次")
             }
         }
     }
@@ -700,7 +760,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             let message = "状态保存失败，已暂停：\(error.localizedDescription)"
             lifecycle.requestedMode = .paused
             endScanning(reason: message)
-            gate = DetectionGate()
             appendLog(message)
             do { try stateStore.invalidate() }
             catch { appendLog("无法移除旧状态文件：\(error.localizedDescription)") }
