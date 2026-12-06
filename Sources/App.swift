@@ -20,7 +20,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private let contextField = NSTextField()
     private let statusBadge = StatusBadge(mode: .paused)
     private let accessibilityStatus = PermissionIndicator("辅助功能")
-    private let recordingStatus = PermissionIndicator("屏幕录制", optionalNote: "仅辅助功能模式无需授予")
     private let loginToggle = NSButton(checkboxWithTitle: "登录时自动启动", target: nil, action: nil)
     private let loginStatus = NSTextField(labelWithString: "")
     private var loginEnabled = true
@@ -38,7 +37,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private let stateStore = ClickerStateStore()
     private var scanHealth = ScanHealth()
     private var scanStatus = ScanStatusLog()
-    private var activeAttempt: (ticket: ScanHealth.Ticket, prompt: PromptWindowIdentity, method: DetectionMethod, permit: RunPermit)?
+    private var activeAttempt: (ticket: ScanHealth.Ticket, candidate: Candidate, permit: RunPermit)?
+    private var museActions: [MuseActionEvidence] = []
+    private var lastRedlineCount = 0
     private var permit: RunPermit?
     private var gate = DetectionGate()
     private var observedKey: String?
@@ -119,7 +120,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let title = label("Muse Clicker")
         title.font = .systemFont(ofSize: 27, weight: .bold)
         let heading = row([appIcon, title, NSView(), statusBadge])
-        let subtitle = note("辅助功能可检测其他桌面的窗口。文字识别仅用于当前桌面前台且未被遮挡的窗口。", size: 12)
+        let subtitle = note("辅助功能读取 Muse 主聊天及批准侧栏。", size: 12)
         return column([heading, subtitle], spacing: 8)
     }
 
@@ -144,47 +145,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     private func makeRulesSection() -> NSView {
+        // Retain the saved fields for compatibility with existing state files.
         methodPopup.addItems(withTitles: ["自动：辅助功能优先，文字识别备用", "仅辅助功能（不截图）", "仅文字识别（需要屏幕录制）"])
-        methodPopup.target = self
-        methodPopup.action = #selector(settingsChanged)
-        methodPopup.setAccessibilityLabel("识别方式")
         dryRun.state = .on
         dryRun.target = self
         dryRun.action = #selector(settingsChanged)
-
-        let help = note("优先始终允许 → 下拉里的始终允许 → 此任务内允许。上方按钮文字只配置最后的回退项。")
-        let methodLabel = label("识别方式", size: 12)
-        methodLabel.font = .systemFont(ofSize: 12, weight: .medium)
-        methodLabel.widthAnchor.constraint(equalToConstant: 192).isActive = true
-        return section("识别规则", symbol: "slider.horizontal.3", [
-            row([methodLabel, methodPopup, NSView()]),
+        return section("识别范围", symbol: "slider.horizontal.3", [
             dryRun,
-            ruleEditor("允许按钮文字", hint: "多个写法用 | 分隔，完整匹配", field: buttonField),
-            ruleEditor("电脑控制说明", hint: "多个写法用 | 分隔，至少匹配一项", field: contextField),
-            help
+            note("仅用辅助功能读取 Muse 主聊天及其批准侧栏。两次确认同一张普通待批卡后，原地按允许。")
         ])
-    }
-
-    private func ruleEditor(_ title: String, hint: String, field: NSTextField) -> NSView {
-        let name = label(title, size: 12)
-        name.font = .systemFont(ofSize: 12, weight: .medium)
-        let caption = column([name, note(hint)], spacing: 4)
-        caption.widthAnchor.constraint(equalToConstant: 192).isActive = true
-        field.font = .systemFont(ofSize: 12)
-        field.bezelStyle = .roundedBezel
-        field.heightAnchor.constraint(greaterThanOrEqualToConstant: 30).isActive = true
-        field.delegate = self
-        field.setAccessibilityLabel(title)
-        field.setAccessibilityHelp(hint)
-        return row([caption, field])
     }
 
     private func makePermissionsSection() -> NSView {
         let ax = button("授权辅助功能", #selector(requestAccessibility))
-        let screen = button("授权屏幕录制", #selector(requestScreenCapture))
         let refresh = button("刷新权限", #selector(updatePermissions))
-        let options = row([ax, screen, refresh, NSView()])
-        let permissions = row([accessibilityStatus, recordingStatus, NSView()])
+        let options = row([ax, refresh, NSView()])
+        let permissions = row([accessibilityStatus, NSView()])
         loginToggle.target = self
         loginToggle.action = #selector(loginPreferenceChanged)
         loginStatus.font = .systemFont(ofSize: 11)
@@ -206,10 +182,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         stopButton.action = #selector(pause)
         stopButton.bezelStyle = .rounded
         stopButton.isEnabled = false
-        let reset = button("恢复默认文字", #selector(resetRules))
         let shortcut = label("紧急暂停  ⌃⌥⌘P", size: 11)
         shortcut.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
-        let actions = row([startButton, stopButton, reset, NSView(), shortcut])
+        let actions = row([startButton, stopButton, NSView(), shortcut])
 
         stateLabel.font = .systemFont(ofSize: 13, weight: .medium)
         stateLabel.textColor = .secondaryLabelColor
@@ -400,19 +375,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         return true
     }
 
-    private var rules: ApprovalRules {
-        ApprovalRules(buttonLabels: ApprovalRules.split(buttonField.stringValue),
-                      contextPhrases: ApprovalRules.split(contextField.stringValue))
-    }
-
     private func armingIssue() -> String? {
         guard let id = targetBundleID, let url = targetURL else { return "请先选择目标应用" }
         guard targetStillMatches(id: id, url: url) else { return "目标应用的 bundle ID 或路径已变化" }
-        guard rules.isValid else { return "回退文字与电脑控制说明均不能为空" }
+        guard id == MuseApprovalPolicy.bundleID else { return "请选择 Muse 作为目标应用" }
         guard AXIsProcessTrusted() else { return "请点击“授权辅助功能”，在系统设置中开启权限" }
-        guard methodPopup.indexOfSelectedItem != RecognitionMode.ocrOnly.rawValue || CGPreflightScreenCaptureAccess() else {
-            return "仅文字识别模式需要先开启屏幕录制权限"
-        }
         return nil
     }
 
@@ -510,14 +477,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         scanHealth.invalidate()
     }
 
-    private func recoverAttempt(_ attempt: (ticket: ScanHealth.Ticket, prompt: PromptWindowIdentity, method: DetectionMethod, permit: RunPermit), reason: String) {
+    private func recoverAttempt(_ attempt: (ticket: ScanHealth.Ticket, candidate: Candidate, permit: RunPermit), reason: String) {
+        let candidate = attempt.candidate
         if attempt.permit.inputMayHaveBeenSent {
-            gate.skipCard(attempt.prompt, method: attempt.method)
+            gate.skipCard(candidate.promptID, method: candidate.method)
+            auditMuseDispatch(candidate, ticket: attempt.ticket, permit: attempt.permit, acknowledged: false)
             appendLog("动作已发送或结果不确定，冷却 600 秒后核验：\(reason)")
         } else {
-            let recovery = gate.preflightFailed(attempt.prompt, method: attempt.method)
+            let recovery = gate.preflightFailed(candidate.promptID, method: candidate.method)
             appendLog("\(reason)；\(recovery)")
         }
+    }
+
+    private func auditMuseDispatch(_ candidate: Candidate, ticket: ScanHealth.Ticket, permit: RunPermit, acknowledged: Bool) {
+        guard let card = candidate.museCard, let time = permit.inputDispatchTime else { return }
+        let stamp = ISO8601DateFormatter()
+        stamp.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let outcome = acknowledged ? "AXPress 返回成功" : "AXPress 调用结果未确认"
+        appendLog("主聊批准动作 #\(ticket.sequence) · \(stamp.string(from: time)) · \(outcome) · 指纹 \(card.fingerprint.prefix(12)) · \(card.summary)")
+        if acknowledged {
+            museActions.removeAll { $0.prompt == candidate.promptID }
+            museActions.append(MuseActionEvidence(id: ticket.sequence, prompt: candidate.promptID,
+                fingerprint: card.fingerprint, sentAt: time))
+        }
+    }
+
+    private func auditMuseInspection(_ evidence: MuseScanEvidence?) {
+        if let evidence, evidence.redlineCount != lastRedlineCount {
+            if evidence.redlineCount > 0 {
+                appendLog("主聊批准：\(evidence.redlineCount) 张待批卡命中现有红线，不发送点击")
+            }
+            lastRedlineCount = evidence.redlineCount
+        }
+        var retained: [MuseActionEvidence] = []
+        for var action in museActions {
+            if Date().timeIntervalSince(action.sentAt) > 30 {
+                appendLog("主聊批准动作 #\(action.id)：30 秒内未确认同指纹消失")
+                continue
+            }
+            if let evidence, evidence.complete {
+                if action.observe(window: evidence.window, present: evidence.presentFingerprints) {
+                    appendLog("主聊批准动作 #\(action.id)：同一主聊窗口两次复查未再发现指纹 \(action.fingerprint.prefix(12))")
+                    continue
+                }
+            } else {
+                action.interrupt()
+            }
+            retained.append(action)
+        }
+        museActions = retained
     }
 
     private func scanMessage(_ key: String, _ message: String) {
@@ -534,10 +542,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             stop(reason: "已暂停：目标应用的 bundle ID 或路径已变化"); return
         }
         guard AXIsProcessTrusted() else { stop(reason: "已暂停：辅助功能权限已失效"); return }
-        let mode = RecognitionMode(rawValue: methodPopup.indexOfSelectedItem) ?? .automatic
-        if mode == .ocrOnly, !CGPreflightScreenCaptureAccess() {
-            stop(reason: "已暂停：屏幕录制权限已失效"); return
-        }
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: targetBundleID).first(where: {
             $0.bundleURL?.standardizedFileURL.resolvingSymlinksInPath() == targetURL && !$0.isTerminated
         }) else {
@@ -549,7 +553,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let roundPermit = RunPermit(parent: permit, deadline: now + ScanHealth.roundTimeout)
         // A stalled AX/Vision operation must not hold a shared detector actor hostage.
         let detector = Detector()
-        let currentRules = rules
         let detectOnly = dryRun.state == .on
         if healthLine != nil { appendLog("扫描轮次开始：\(ticket.generation)/\(ticket.sequence)，截止 30 秒") }
         Task { @MainActor in
@@ -562,10 +565,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             do {
                 let target = TargetIdentity(bundleID: targetBundleID, url: targetURL)
                 let result = try await AsyncDeadline.run(seconds: roundPermit.remaining, onTimeout: { roundPermit.cancel() }) {
-                    await detector.inspect(pid: app.processIdentifier, target: target, rules: currentRules, mode: mode, permit: roundPermit, windowOffset: Int((ticket.sequence - 1) / 2))
+                    await detector.inspectMuse(pid: app.processIdentifier, target: target, permit: roundPermit)
                 }
                 guard running, permit.isActive(), scanHealth.accepts(ticket) else { return }
                 guard roundPermit.isActive() else { throw ScanTimeout() }
+                auditMuseInspection(result.museEvidence)
                 gate.observeEmptyWindows(result.emptyWindows)
                 switch result.outcome {
                 case .pauseRun(let reason): stop(reason: "已暂停：\(reason)")
@@ -585,16 +589,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                         scanMessage("held:\(message)", "扫描仍在运行：候选全部等待；\(message)")
                         setState(message); return
                     }
-                    scanMessage("found", "扫描命中可核验候选；按窗口轮流取得两次稳定观测")
+                    scanMessage("found", "扫描命中待批卡；分别取得两次稳定观测")
                     let ready = gate.observe(candidate.key, promptID: candidate.promptID, contentKey: candidate.contentKey,
                         onReclickLimit: {
-                            appendLog("已达同卡重点击上限（首次＋5 次）：停止发送点击；600 秒后只重新核验，不返还预算")
+                            appendLog("已达同卡重点击上限（首次＋5 次）：停止发送点击；600 秒后仅核验")
                         }, onCooldownProbe: {
                             appendLog("冷却期满：重新核验当前提示，保留已用点击预算；达限卡仍不发送点击")
                         }, onTimeoutRelease: {
                             appendLog("门闩超时释放：当前完整合规提示已重新验证，仍须两次稳定观测及点前复核")
                         })
-                    let location = candidate.desktopState.description
+                    let location = "Muse 主聊天"
                     let logKey = "\(candidate.key):\(location):\(candidates.count)"
                     if observedKey != logKey {
                         appendLog("\(candidate.method.rawValue) · \(location) · \(candidate.plan.description)")
@@ -604,34 +608,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                         setState("仅识别 · \(location) · \(candidate.plan.description)")
                     } else if ready {
                         gate.clicked(candidate.promptID, method: candidate.method)
-                        activeAttempt = (ticket, candidate.promptID, candidate.method, roundPermit)
+                        activeAttempt = (ticket, candidate, roundPermit)
                         scanHealth.phase("点前复核/发送动作", ticket: ticket)
                         let report = try await AsyncDeadline.run(seconds: roundPermit.remaining, onTimeout: { roundPermit.cancel() }) {
-                            await detector.perform(candidate, rules: currentRules, permit: roundPermit)
+                            await detector.performMuse(candidate, permit: roundPermit)
                         }
                         guard running, permit.isActive(), scanHealth.accepts(ticket) else { return }
                         guard roundPermit.isActive() else { throw ScanTimeout() }
+                        let attempt = (ticket, candidate, roundPermit)
                         activeAttempt = nil
                         if let skipped = report.skippedFrame {
-                            if skipped.primaryWasSent || roundPermit.inputMayHaveBeenSent {
-                                gate.skipCard(candidate.promptID, method: candidate.method)
-                                appendLog("动作已发送或结果不确定，冷却 600 秒后核验：\(skipped.message)")
-                            } else {
-                                let recovery = gate.preflightFailed(candidate.promptID, method: candidate.method)
-                                appendLog("\(skipped.message)；\(recovery)")
-                            }
-                            setState(skipped.message); return
+                            recoverAttempt(attempt, reason: skipped.message)
+                            setState(skipped.message)
+                            return
                         }
                         for line in report.logs { appendLog(line) }
                         if case .pauseRun(let reason) = report.abort {
-                            recoverAttempt((ticket, candidate.promptID, candidate.method, roundPermit), reason: reason)
+                            recoverAttempt(attempt, reason: reason)
                             stop(reason: "已暂停：\(reason)")
                         } else if case .skipCard(let reason) = report.abort {
-                            recoverAttempt((ticket, candidate.promptID, candidate.method, roundPermit), reason: reason)
-                            setState("继续扫描，当前提示退避/冷却")
+                            recoverAttempt(attempt, reason: reason)
+                            setState("点击结果不确定，继续扫描其他卡")
                         } else if let choice = report.choice {
                             gate.clicked(candidate.promptID, method: candidate.method)
                             gate.succeeded(candidate.promptID)
+                            auditMuseDispatch(candidate, ticket: ticket, permit: roundPermit, acknowledged: true)
                             clickCount += 1
                             appendLog("已发送点击：\(choice.rawValue) · \(candidate.method.rawValue) · 本次启动累计 \(clickCount) 次")
                             setState("已发送点击，等待提示消失；累计 \(clickCount) 次")
@@ -678,26 +679,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     func controlTextDidChange(_ obj: Notification) { settingsChanged() }
 
-    @objc private func resetRules() {
-        window.endEditing(for: nil)
-        let defaults = ApprovalRules()
-        buttonField.stringValue = defaults.buttonLabels.joined(separator: " | ")
-        contextField.stringValue = defaults.contextPhrases.joined(separator: " | ")
-        settingsChanged()
-    }
-
     @objc private func requestAccessibility() {
         stop(reason: "正在设置权限，当前暂停")
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
         openPrivacy("Privacy_Accessibility")
-    }
-
-    @objc private func requestScreenCapture() {
-        stop(reason: "正在设置权限，当前暂停")
-        // User-triggered only. The loop never requests system permission.
-        _ = CGRequestScreenCaptureAccess()
-        openPrivacy("Privacy_ScreenCapture")
     }
 
     private func openPrivacy(_ anchor: String) {
@@ -706,7 +692,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     @objc private func updatePermissions() {
         accessibilityStatus.update(granted: AXIsProcessTrusted())
-        recordingStatus.update(granted: CGPreflightScreenCaptureAccess())
     }
 
     private func setState(_ value: String) {

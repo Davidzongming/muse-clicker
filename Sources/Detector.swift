@@ -1,8 +1,9 @@
 import AppKit
 import ApplicationServices
+#if !MUSE_MAIN_RELEASE
 import ScreenCaptureKit
 import Vision
-import os
+#endif
 
 struct TargetIdentity {
     let bundleID: String
@@ -49,13 +50,14 @@ struct Candidate {
     let plan: ApprovalPlan
     let frame: CGRect
     let promptID: PromptWindowIdentity
-    var contentKey: String { plan.contentKey }
+    var contentKey: String { museCard?.fingerprint ?? plan.contentKey }
     let window: AXUIElement?
     let capturedAt: Date
     let baselineWindows: Set<CGWindowID>
     let baselineAXWindows: Set<CFHashCode>
     let baselineControls: [ApprovalControl]
     let desktopState: DesktopWindowState
+    var museCard: MuseCard? = nil
     var key: String {
         let windowKey = method == .accessibility ? promptID.accessibilityID : promptID.cgWindowID.map(UInt.init)
         return "\(pid):\(method.rawValue):\(windowKey ?? 0):\(coordinateKey(frame.minX)):\(coordinateKey(frame.minY)):\(coordinateKey(frame.width)):\(coordinateKey(frame.height)):\(plan.stableKey)"
@@ -69,6 +71,7 @@ enum Inspection {
 struct InspectionResult {
     let outcome: Inspection
     let emptyWindows: [PromptWindowIdentity]
+    var museEvidence: MuseScanEvidence? = nil
 }
 
 struct AXSnapshotBudget: Equatable {
@@ -272,6 +275,7 @@ enum AXReader {
     }
 }
 
+#if !MUSE_MAIN_RELEASE
 enum ScreenshotCapture {
     typealias Completion = @Sendable (CGImage?, Error?) -> Void
 
@@ -783,3 +787,7 @@ actor Detector {
         }
     }
 }
+
+#else
+actor Detector {}
+#endif

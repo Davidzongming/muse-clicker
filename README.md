@@ -1,19 +1,17 @@
 # Muse Clicker
 
-Muse Clicker is a native macOS menu bar utility for automatically approving configured permission prompts from AI agent tools. It lets an agent continue working without someone repeatedly clicking Allow. You choose the target application and its matching rules. **Muse was the first tested use case.** The same approach applies to any agent tool whose approval controls can be reliably identified through macOS Accessibility or on-screen text.
+Muse Clicker is a native macOS menu bar utility that handles ordinary pending approvals visible in the Muse main chat or its approvals panel. The 0.7.0 candidate uses local macOS Accessibility. It leaves the selected conversation and the user's input focus alone. It makes no network or model calls.
 
 ## What it does
 
-- **Accessibility first.** Read accessible prompts in covered windows, then invoke the verified control without bringing the target window forward. Vision OCR is a fallback for an unobscured foreground window on the current Space.
-- **Verify before approving.** Match the selected app’s bundle ID and installation path, then require the prompt context, an Allow option, and a Deny control. Two stable observations are required, and a window is locked after approval until the prompt’s disappearance is confirmed.
-- **Handle approval choices.** Prefer a direct Always Allow option, then a verified Always Allow menu item, then the per-task option. If the menu has no matching item, confirm it has closed before attempting the per-task fallback.
-- **Stay in control.** First launch starts paused with dry run selected. Dry run logs the intended action without clicking. A real detection settings change pauses and names the changed control in the log. Press **Control + Option + Command + P** to pause immediately.
-- **Resume unattended scans.** Changes to settings and arming mode are saved immediately. The app restores a previously armed mode after launch or wake once the target and permissions pass validation. Launch at Login is enabled by default and configurable in the window. Known pre-input failures back off before retrying; uncertain actions cool down while other windows continue scanning.
-- **Keep a local record.** Timestamped activity is appended to `~/Library/Logs/MuseClicker.log`. OCR processes images in memory. The application makes no network requests.
+- Recognizes the text and ordinary Allow and Deny controls inside each named pending request. The existing redline filter applies to the request itself. A payment, messaging or production request identified by that filter stays pending.
+- Requires two stable observations and re-reads the target app, main chat, request content and control before sending `AXPress`. The current card can use one initial attempt and five re-clicks. Backoff, cooldown and an incomplete AX read do not replenish that budget.
+- Logs each dispatched action with a sequence number, time, request summary, fingerprint and AX result. A follow-up log records whether the same fingerprint was absent in two complete reads of the same window. AX success alone does not establish that a real card was dismissed.
+- First launch starts paused with dry run selected. In dry run, the app reports candidates and sends no input. Press **Control + Option + Command + P** to pause. The existing saved setting for Launch at Login and arming is restored when the target and permissions still validate.
 
 ## Build and run
 
-Requires macOS 15.2 or later and Apple Command Line Tools. The build produces a universal app for Apple Silicon and Intel, plus a ZIP, in `dist/`.
+Requires macOS 15.2 or later and Apple Command Line Tools. The build produces a locally signed universal application and a ZIP in `dist/`.
 
 ```sh
 bash signing/setup-signing.sh
@@ -21,22 +19,23 @@ bash build.sh
 bash check.sh
 ```
 
-The setup script creates or reuses a local signing identity in your login keychain. Keep that identity and use the same application path for future builds to preserve the signed identity macOS uses for permissions. This repository distributes source. Local builds use a self-signed identity.
+Use the same local signing identity and application path across builds to retain the macOS Accessibility grant. The candidate is sent to Yo for installation. Build and checks do not launch it.
 
-1. Open `dist/Muse Clicker.app` from the location you intend to keep using. Select the application that hosts the agent’s approval dialog.
-2. Grant **Accessibility** using the app’s permission button. Grant **Screen Recording** only if you want OCR fallback.
-3. Enter the exact Allow label and a distinctive phrase from the request if the defaults do not fit. Keep dry run enabled and start recognition. Trigger a real prompt and confirm the planned action in the log.
-4. Once the match is correct and you’re comfortable granting that approval, turn off dry run and start automatic clicking. Use the menu bar or the pause shortcut to stop.
-5. Check **登录时自动启动** (Launch at Login) in the permissions section. macOS may ask you to allow **Muse Clicker** in System Settings → General → Login Items. Pause before quitting if you want the next launch to stay paused.
+1. Launch the authorized build, select Muse, and confirm Accessibility is enabled.
+2. Leave Muse on its main chat and turn on its Approvals panel if needed. Use dry run to verify what Clicker sees.
+3. To arm automatic handling, turn off dry run and start. The menu bar item and pause shortcut stop sending actions.
 
-## Technology and verification
+## 0.7.0 (build 16) candidate
 
-Swift and AppKit provide the native interface. The Accessibility API reads target windows and invokes `AXPress`. ScreenCaptureKit, Vision OCR, and Core Graphics support the visible-window fallback. macOS TCC handles Accessibility and Screen Recording permissions. The signing scripts use OpenSSL, Keychain, and a stable code signing requirement. An atomic JSON snapshot in `~/Library/Application Support/MuseClicker/state.json` stores settings and arming mode. The login item uses `SMAppService.mainApp`.
+The 0.6.0 logs recorded several pre-input failures on December 6, including 11:43:44, 11:54:33 and 18:23:03. The button's `AXWindow` attribute returned an `AXApplication` while the verified native window was an `AXWindow`. The comparison was between AX elements. The CG window number 47787 was diagnostic only. These failures happened before `AXPress` was called. The candidate proves ownership with the freshly enumerated native window → main Muse document → pending request → Allow child path and verifies the control's PID. The application-element fallback is accepted with that proof. A known contradictory window owner is still rejected.
 
-Live verification includes automatic approval of real Muse prompts, approval with the target window covered, discovery after 3 and 5 minutes idle on the current desktop, and permission retention across rebuilds with the same signing identity. The **0.5.3** noninteractive suite also exercises saved state, restart and wake decisions, and per-card abort handling.
+The legacy matcher also combined the entire window's text and controls. Captured wording such as “wants to operate your computer” was outside its default context list. Two matching buttons vetoed the window. Applying the redline matcher to the transcript could block an unrelated ordinary request. The candidate uses the unchanged redline matcher on each pending request subtree and queues the separate eligible cards independently. It does not require request IDs, infer their originating chat or treat historical rows as pending.
 
+The candidate scans the native main chat and visible approvals sidebar using only AX. There is no chat patrol, activation, OCR or click fallback from screen coordinates in the shipping path. Existing settings files remain valid. The former whole-window and OCR matching paths are retained for offline regression checks.
 
-## 0.6.0 (build 15): recovery and scan health
+Required live acceptance follows Yo's replacement. Use two ordinary test cards from distinguishable sources, confirm an actual Clicker dispatch in the log, and verify dismissal in the UI with no competing action. Review one redline sample and verify no Clicker dispatch for it. Offline checks and prior sidebar observation do not establish live acceptance or a universal success rate.
+
+## Historical 0.6.0 (build 15) recovery notes
 
 The 2026-12-06 incident is consistent with a pre-input AX ownership failure being incorrectly quarantined. The 10:24:13 “AX 控件不再属于目标窗口” check precedes `AXUIElementPerformAction`, so that error proves no primary action was sent. Previously every non-global `ApprovalFailure` became `skipCard`, whose `wasSkipped` hold never took the ordinary 25-second timeout path. The 10:24:25 “等待 AX 命中” line can then alternate with a silently skipped candidate; log silence alone does not prove the timer stopped. Read-only process sampling during diagnosis found `tick → Detector.inspect → AXReader.snapshot`, with the main run loop alive. No application restart was used for diagnosis.
 

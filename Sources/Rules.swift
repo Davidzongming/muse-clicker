@@ -122,9 +122,11 @@ struct PromptWindowIdentity: Hashable {
     let pid: pid_t
     var accessibilityID: CFHashCode?
     var cgWindowID: CGWindowID?
+    var cardFingerprint: String?
 
     func mayReferToSameWindow(as other: Self) -> Bool {
         guard pid == other.pid else { return false }
+        if let cardFingerprint, let otherCard = other.cardFingerprint, cardFingerprint != otherCard { return false }
         if let ax = accessibilityID, ax == other.accessibilityID { return true }
         if let cg = cgWindowID, let otherCG = other.cgWindowID { return cg == otherCG }
         if accessibilityID != nil, other.accessibilityID != nil { return false }
@@ -663,6 +665,7 @@ final class RunPermit: @unchecked Sendable {
     private let lock = NSLock()
     private var active = true
     private var dispatched = false
+    private var dispatchTime: Date?
     private let parent: RunPermit?
     let deadline: TimeInterval?
     init(parent: RunPermit? = nil, deadline: TimeInterval? = nil) {
@@ -675,11 +678,13 @@ final class RunPermit: @unchecked Sendable {
         return enabled && (deadline.map { ProcessInfo.processInfo.systemUptime < $0 } ?? true) && (parent?.isActive() ?? true)
     }
     var inputMayHaveBeenSent: Bool { lock.lock(); defer { lock.unlock() }; return dispatched }
+    var inputDispatchTime: Date? { lock.lock(); defer { lock.unlock() }; return dispatchTime }
     func authorizeInput() -> Bool {
         guard isActive() else { return false }
         lock.lock(); defer { lock.unlock() }
         guard active, deadline.map({ ProcessInfo.processInfo.systemUptime < $0 }) ?? true else { return false }
         dispatched = true
+        dispatchTime = Date()
         return true
     }
     var remaining: TimeInterval { deadline.map { max(0.001, $0 - ProcessInfo.processInfo.systemUptime) } ?? ScanHealth.roundTimeout }

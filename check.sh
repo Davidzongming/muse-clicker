@@ -10,7 +10,7 @@ xcrun swiftc -swift-version 5 -parse-as-library -module-cache-path "$MODULE_CACH
     Sources/Rules.swift Sources/ScanHealth.swift Checks/WorkflowChecks.swift -o .build/workflow-check
 .build/workflow-check
 xcrun swiftc -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos15.2" \
-    -module-cache-path "$MODULE_CACHE" Sources/Rules.swift Sources/ScanHealth.swift Sources/Detector.swift Checks/CaptureChecks.swift \
+    -module-cache-path "$MODULE_CACHE" Sources/Rules.swift Sources/ScanHealth.swift Sources/MuseCards.swift Sources/MuseMainAX.swift Sources/Detector.swift Checks/CaptureChecks.swift \
     -o .build/capture-check
 .build/capture-check
 xcrun swiftc -swift-version 5 -parse-as-library -module-cache-path "$MODULE_CACHE" \
@@ -25,6 +25,9 @@ xcrun swiftc -swift-version 5 -parse-as-library -module-cache-path "$MODULE_CACH
 xcrun swiftc -swift-version 5 -parse-as-library -module-cache-path "$MODULE_CACHE" \
     Sources/Rules.swift Sources/ScanHealth.swift Checks/RecoveryChecks.swift -o .build/recovery-check
 .build/recovery-check
+xcrun swiftc -swift-version 5 -parse-as-library -module-cache-path "$MODULE_CACHE" \
+    Sources/Rules.swift Sources/ScanHealth.swift Sources/MuseCards.swift Checks/MuseCardsChecks.swift -o .build/muse-cards-check
+.build/muse-cards-check
 plutil -lint Resources/Info.plist
 if [ -d 'dist/Muse Clicker.app' ]; then
     source ./signing/identity.sh
@@ -41,7 +44,7 @@ if [ -d 'dist/Muse Clicker.app' ]; then
 fi
 if [ "$#" -gt 0 ]; then
     xcrun swiftc -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos15.2" \
-        -module-cache-path "$MODULE_CACHE" Sources/Rules.swift Sources/ScanHealth.swift Sources/Detector.swift Checks/ImageCheck.swift \
+        -module-cache-path "$MODULE_CACHE" Sources/Rules.swift Sources/ScanHealth.swift Sources/MuseCards.swift Sources/MuseMainAX.swift Sources/Detector.swift Checks/ImageCheck.swift \
         -o .build/image-check
     .build/image-check "$1"
 fi
