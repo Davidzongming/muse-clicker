@@ -1,6 +1,6 @@
 # Muse Clicker
 
-Muse Clicker is a native macOS menu bar utility that handles ordinary pending approvals visible in the Muse main chat or its approvals panel. The 0.7.0 candidate uses local macOS Accessibility. It leaves the selected conversation and the user's input focus alone. It makes no network or model calls.
+Muse Clicker is a native macOS menu bar utility that handles ordinary pending approvals visible in the Muse main chat or its approvals panel. Version 0.7.0 uses local macOS Accessibility. It leaves the selected conversation and the user's input focus alone. It makes no network or model calls.
 
 ## What it does
 
@@ -19,21 +19,29 @@ bash build.sh
 bash check.sh
 ```
 
-Use the same local signing identity and application path across builds to retain the macOS Accessibility grant. The candidate is sent to Yo for installation. Build and checks do not launch it.
+Use the same local signing identity and application path across builds to retain the macOS Accessibility grant. The build and checks leave the running app alone.
 
 1. Launch the authorized build, select Muse, and confirm Accessibility is enabled.
 2. Leave Muse on its main chat and turn on its Approvals panel if needed. Use dry run to verify what Clicker sees.
 3. To arm automatic handling, turn off dry run and start. The menu bar item and pause shortcut stop sending actions.
 
-## 0.7.0 (build 16) candidate
+## 0.7.0 (build 16)
 
-The 0.6.0 logs recorded several pre-input failures on December 6, including 11:43:44, 11:54:33 and 18:23:03. The button's `AXWindow` attribute returned an `AXApplication` while the verified native window was an `AXWindow`. The comparison was between AX elements. The CG window number 47787 was diagnostic only. These failures happened before `AXPress` was called. The candidate proves ownership with the freshly enumerated native window → main Muse document → pending request → Allow child path and verifies the control's PID. The application-element fallback is accepted with that proof. A known contradictory window owner is still rejected.
+Version 0.7.0 went into service on December 6, 2026 at 20:52 New York time (PID 33960).
 
-The legacy matcher also combined the entire window's text and controls. Captured wording such as “wants to operate your computer” was outside its default context list. Two matching buttons vetoed the window. Applying the redline matcher to the transcript could block an unrelated ordinary request. The candidate uses the unchanged redline matcher on each pending request subtree and queues the separate eligible cards independently. It does not require request IDs, infer their originating chat or treat historical rows as pending.
+The 0.6.0 logs recorded several pre-input failures on December 6, including 11:43:44, 11:54:33 and 18:23:03. The button's `AXWindow` attribute returned an `AXApplication` while the verified native window was an `AXWindow`. The comparison was between AX elements. The CG window number 47787 was diagnostic only. These failures happened before `AXPress` was called. Version 0.7.0 verifies ownership with the freshly enumerated native window → main Muse document → pending request → Allow child path and verifies the control's PID. The application-element fallback is accepted with that proof. A known contradictory window owner is still rejected.
 
-The candidate scans the native main chat and visible approvals sidebar using only AX. There is no chat patrol, activation, OCR or click fallback from screen coordinates in the shipping path. Existing settings files remain valid. The former whole-window and OCR matching paths are retained for offline regression checks.
+The legacy matcher also combined the entire window's text and controls. Captured wording such as “wants to operate your computer” was outside its default context list. Two matching buttons vetoed the window. Applying the redline matcher to the transcript could block an unrelated ordinary request. Version 0.7.0 applies the unchanged redline matcher on each pending request subtree and queues the separate eligible cards independently. It does not require request IDs, infer their originating chat or treat historical rows as pending.
 
-Required live acceptance follows Yo's replacement. Use two ordinary test cards from distinguishable sources, confirm an actual Clicker dispatch in the log, and verify dismissal in the UI with no competing action. Review one redline sample and verify no Clicker dispatch for it. Offline checks and prior sidebar observation do not establish live acceptance or a universal success rate.
+Version 0.7.0 scans the native main chat and visible approvals sidebar using only AX. There is no chat patrol, activation, OCR or click fallback from screen coordinates in the shipping path. Existing settings files remain valid. The former whole-window and OCR matching paths are retained for offline regression checks.
+
+### Live results and verification limits
+
+On December 6, 2026, Clicker sent `AXPress` for two ordinary live approval cards from separate disposable chats, one opened in native Muse and one in Chrome. The logs recorded action `#285` at 20:56:46 and `#446` at 20:59:02 (New York time). Both cards disappeared. Two follow-up reads of the same main-chat window found neither card's respective fingerprint (`dbb44aca1c59` and `62887fc643ed`).
+
+The unchanged payment, messaging and production redline filter is covered by offline checks. Live red-line verification is still outstanding. Muse rendered generic Computer control wording on the live test card and did not expose the supplied red-line label on the card itself.
+
+The card text did not contain the test markers. The two results establish those specific main-chat approvals. Coverage across Spaces and across all chats remains unverified.
 
 ## Historical 0.6.0 (build 15) recovery notes
 
@@ -53,4 +61,4 @@ Full all-chat coverage is **conditional, not established**. AX describes rendere
 
 Offline checks exercise pre-input ownership recovery, bounded backoff, preserved budgets across pause/observation gaps, repeated cap cooldowns with no extra clicks, skipped-card recovery, visible flicker/isolation transitions, window scheduling, callback/round deadlines, generation fencing and sensitive-request rejection, alongside all existing word-list positive/negative, geometry, workflow, state and packaging checks. These checks use synthetic data and in-memory images, not live approvals.
 
-After an authorized replacement, verify the reported version/build, existing Accessibility/Screen Recording status, target path, rule text, dry-run/arming mode and login preference. Then use ordinary real cards to check foreground, covered-window and Space changes, finite pre-input retry logs (including both window identities), continued five-minute health logs, pause/resume budget retention and the first-plus-five cap. Check another exposed side-chat window can progress while one is cooling; unopened chats and same-window multi-card cases remain unverified. No payment, messaging or production action should be used as a live automatic approval test. This build is prepared locally; it has not been launched by the build/check process.
+The 0.6.0 rollout checklist called for verifying the reported version/build, existing Accessibility/Screen Recording status, target path, rule text, dry-run/arming mode and login preference. It also called for ordinary live tests of foreground, covered-window and Space changes, finite pre-input retry logs (including both window identities), continued five-minute health logs, pause/resume budget retention and the first-plus-five cap. The checklist included testing another exposed side-chat window while one was cooling, with unopened chats and same-window multi-card cases unverified for 0.6.0. Live test actions should have no payment, messaging or production effects.
